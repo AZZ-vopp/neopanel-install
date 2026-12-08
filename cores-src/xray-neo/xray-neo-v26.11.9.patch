@@ -1,0 +1,605 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index cae9735..5460779 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -159,6 +159,11 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
+ 	}
+ 
+ 	if user != nil && len(user.Email) > 0 {
++		// xray-neo: per-user speed limit, inside the stats wrappers so splice still finds *SizeStatWriter
++		if l := neoLimiter(sessionInbound); l != nil {
++			inboundLink.Writer = &NeoLimitWriter{Ctx: ctx, Bucket: l.Up, Writer: inboundLink.Writer}
++			outboundLink.Writer = &NeoLimitWriter{Ctx: ctx, Bucket: l.Down, Writer: outboundLink.Writer}
++		}
+ 		p := d.policy.ForLevel(user.Level)
+ 		if p.Stats.UserUplink {
+ 			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
+@@ -194,6 +199,11 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
+ 		user = sessionInbound.User
+ 	}
+ 
++	// xray-neo: per-user speed limit, below the stats wrappers
++	if l := neoLimiter(sessionInbound); l != nil {
++		link.Reader = &NeoLimitReader{Ctx: ctx, Bucket: l.Up, Reader: link.Reader}
++		link.Writer = &NeoLimitWriter{Ctx: ctx, Bucket: l.Down, Writer: link.Writer}
++	}
+ 	link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader}
+ 
+ 	if user != nil && len(user.Email) > 0 {
+diff --git a/app/dispatcher/neospeed.go b/app/dispatcher/neospeed.go
+new file mode 100644
+index 0000000..2dc0176
+--- /dev/null
++++ b/app/dispatcher/neospeed.go
+@@ -0,0 +1,83 @@
++package dispatcher
++
++// xray-neo (NeoPanel patch): per-user speed limit wrappers. See common/neospeed.
++
++import (
++	"context"
++
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/neospeed"
++	"github.com/xtls/xray-core/common/session"
++)
++
++// neoLimiter returns the user's shared limiter, or nil when the user's level has no speed limit. A limited
++// connection must not be spliced (kernel copy bypasses the wrappers), so splice is switched off for it.
++func neoLimiter(sessionInbound *session.Inbound) *neospeed.Limiter {
++	if sessionInbound == nil || sessionInbound.User == nil || len(sessionInbound.User.Email) == 0 {
++		return nil
++	}
++	l := neospeed.ForUser(sessionInbound.User.Email, sessionInbound.User.Level)
++	if l != nil {
++		sessionInbound.CanSpliceCopy = 3
++	}
++	return l
++}
++
++// NeoLimitWriter sends at most the bucket's rate, in small chunks.
++type NeoLimitWriter struct {
++	Ctx    context.Context
++	Bucket *neospeed.Bucket
++	Writer buf.Writer
++}
++
++func (w *NeoLimitWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	for !mb.IsEmpty() {
++		max := w.Bucket.Chunk()
++		size := 0
++		i := 0
++		for i < len(mb) && (i == 0 || size+int(mb[i].Len()) <= max) {
++			size += int(mb[i].Len())
++			i++
++		}
++		chunk := mb[:i:i]
++		mb = mb[i:]
++		w.Bucket.Wait(w.Ctx, size)
++		if err := w.Writer.WriteMultiBuffer(chunk); err != nil {
++			buf.ReleaseMulti(mb)
++			return err
++		}
++	}
++	return nil
++}
++
++func (w *NeoLimitWriter) Close() error {
++	return common.Close(w.Writer)
++}
++
++func (w *NeoLimitWriter) Interrupt() {
++	common.Interrupt(w.Writer)
++}
++
++// NeoLimitReader waits after each read until the bytes fit the bucket's rate.
++type NeoLimitReader struct {
++	Ctx    context.Context
++	Bucket *neospeed.Bucket
++	Reader buf.Reader
++}
++
++func (r *NeoLimitReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	mb, err := r.Reader.ReadMultiBuffer()
++	if n := mb.Len(); n > 0 {
++		r.Bucket.Wait(r.Ctx, int(n))
++	}
++	return mb, err
++}
++
++func (r *NeoLimitReader) Interrupt() {
++	common.Interrupt(r.Reader)
++}
++
++func (r *NeoLimitReader) Close() error {
++	return common.Close(r.Reader)
++}
+diff --git a/app/dispatcher/neospeed_test.go b/app/dispatcher/neospeed_test.go
+new file mode 100644
+index 0000000..567e8fc
+--- /dev/null
++++ b/app/dispatcher/neospeed_test.go
+@@ -0,0 +1,81 @@
++package dispatcher
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/neospeed"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/session"
++)
++
++type countWriter struct{ n int32 }
++
++func (w *countWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	w.n += mb.Len()
++	buf.ReleaseMulti(mb)
++	return nil
++}
++
++type endlessReader struct{}
++
++func (endlessReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	b := buf.New()
++	b.Extend(buf.Size)
++	return buf.MultiBuffer{b}, nil
++}
++
++func TestNeoLimitWriterRate(t *testing.T) {
++	rate := neospeed.MbpsToBytes(8) // 1 MB/s
++	bucket := neospeed.NewBucket(rate)
++	bucket.Reserve(int(rate)) // no burst
++	w := &NeoLimitWriter{Ctx: context.Background(), Bucket: bucket, Writer: &countWriter{}}
++	start := time.Now()
++	for i := 0; i < 8; i++ { // 8 × 64 KiB in big MultiBuffers
++		mb := buf.MultiBuffer{}
++		for j := 0; j < 8; j++ {
++			b := buf.New()
++			b.Extend(buf.Size)
++			mb = append(mb, b)
++		}
++		if err := w.WriteMultiBuffer(mb); err != nil {
++			t.Fatal(err)
++		}
++	}
++	got := float64(w.Writer.(*countWriter).n) / time.Since(start).Seconds()
++	if got > rate*1.1 || got < rate*0.9 {
++		t.Fatalf("writer moved %.0f B/s, want %.0f ±10%%", got, rate)
++	}
++}
++
++func TestNeoLimitReaderRate(t *testing.T) {
++	rate := neospeed.MbpsToBytes(8)
++	bucket := neospeed.NewBucket(rate)
++	bucket.Reserve(int(rate))
++	r := &NeoLimitReader{Ctx: context.Background(), Bucket: bucket, Reader: endlessReader{}}
++	start := time.Now()
++	total := 0
++	for time.Since(start) < 500*time.Millisecond {
++		mb, _ := r.ReadMultiBuffer()
++		total += int(mb.Len())
++		buf.ReleaseMulti(mb)
++	}
++	got := float64(total) / time.Since(start).Seconds()
++	if got > rate*1.1 || got < rate*0.9 {
++		t.Fatalf("reader moved %.0f B/s, want %.0f ±10%%", got, rate)
++	}
++}
++
++func TestNeoLimiterSwitchesOffSplice(t *testing.T) {
++	neospeed.SetLevels(map[uint32]neospeed.Rate{7: {Up: 1000, Down: 1000}})
++	in := &session.Inbound{CanSpliceCopy: 2, User: &protocol.MemoryUser{Email: "splice@x", Level: 7}}
++	if neoLimiter(in) == nil || in.CanSpliceCopy != 3 {
++		t.Fatal("a limited user must not use splice")
++	}
++	free := &session.Inbound{CanSpliceCopy: 2, User: &protocol.MemoryUser{Email: "free@x", Level: 0}}
++	if neoLimiter(free) != nil || free.CanSpliceCopy != 2 {
++		t.Fatal("an unlimited user keeps splice")
++	}
++}
+diff --git a/common/neospeed/neospeed.go b/common/neospeed/neospeed.go
+new file mode 100644
+index 0000000..7a3a173
+--- /dev/null
++++ b/common/neospeed/neospeed.go
+@@ -0,0 +1,202 @@
++// Package neospeed is the xray-neo speed limit (NeoPanel patch, not part of upstream Xray).
++//
++// Every user (by email) gets one token bucket per direction, shared by all of that user's connections, so opening ten
++// connections still gives the plan speed in total. The speed comes from the user's level: the patched
++// infra/conf/policy.go reads "uplinkMbps" / "downlinkMbps" from "policy.levels" (fields the official Xray ignores)
++// and calls SetLevels. Levels without a speed, and users without an email, are not limited.
++package neospeed
++
++import (
++	"context"
++	"sync"
++	"time"
++)
++
++// BurstSeconds is how much unused speed a bucket may save up (~1 s worth).
++const BurstSeconds = 1.0
++
++// Rate is a speed in bytes per second for each direction; 0 = unlimited.
++type Rate struct {
++	Up   float64
++	Down float64
++}
++
++// MbpsToBytes converts megabits per second (10^6 bit/s) to bytes per second.
++func MbpsToBytes(mbps float64) float64 {
++	if mbps <= 0 {
++		return 0
++	}
++	return mbps * 1e6 / 8
++}
++
++var (
++	levelsMu sync.RWMutex
++	levels   = map[uint32]Rate{}
++
++	usersMu sync.Mutex
++	users   = map[string]*Limiter{}
++)
++
++// SetLevels replaces the speed table (level -> rate). Called while the config is built.
++func SetLevels(m map[uint32]Rate) {
++	n := make(map[uint32]Rate, len(m))
++	for k, v := range m {
++		if v.Up > 0 || v.Down > 0 {
++			n[k] = v
++		}
++	}
++	levelsMu.Lock()
++	levels = n
++	levelsMu.Unlock()
++}
++
++// LevelRate returns the rate configured for a level (zero Rate = unlimited).
++func LevelRate(level uint32) Rate {
++	levelsMu.RLock()
++	defer levelsMu.RUnlock()
++	return levels[level]
++}
++
++// Limiter holds the two buckets of one user.
++type Limiter struct {
++	Up   *Bucket
++	Down *Bucket
++}
++
++// ForUser returns the shared limiter of a user, updating its speed to the given level, or nil when the level has no
++// speed limit. A user whose level became unlimited has an existing limiter set to unlimited so that connections that
++// are still open speed up as well.
++func ForUser(email string, level uint32) *Limiter {
++	if email == "" {
++		return nil
++	}
++	r := LevelRate(level)
++	usersMu.Lock()
++	defer usersMu.Unlock()
++	l := users[email]
++	if r.Up <= 0 && r.Down <= 0 {
++		if l != nil {
++			l.Up.SetRate(0)
++			l.Down.SetRate(0)
++		}
++		return nil
++	}
++	if l == nil {
++		l = &Limiter{Up: NewBucket(r.Up), Down: NewBucket(r.Down)}
++		users[email] = l
++		return l
++	}
++	l.Up.SetRate(r.Up)
++	l.Down.SetRate(r.Down)
++	return l
++}
++
++// Bucket is a token bucket that may go into debt: a caller takes the bytes it moved and sleeps until the bucket is
++// back at zero. Safe for concurrent use; all callers together get the configured rate.
++type Bucket struct {
++	mu     sync.Mutex
++	rate   float64 // bytes per second, 0 = unlimited
++	burst  float64
++	tokens float64
++	last   time.Time
++}
++
++// NewBucket returns a bucket with the given rate (bytes per second), starting full.
++func NewBucket(rate float64) *Bucket {
++	b := &Bucket{last: time.Now()}
++	b.setRateLocked(rate)
++	b.tokens = b.burst
++	return b
++}
++
++func (b *Bucket) setRateLocked(rate float64) {
++	if rate < 0 {
++		rate = 0
++	}
++	b.rate = rate
++	b.burst = rate * BurstSeconds
++	if b.tokens > b.burst {
++		b.tokens = b.burst
++	}
++}
++
++func (b *Bucket) advanceLocked(now time.Time) {
++	if b.rate > 0 {
++		b.tokens += now.Sub(b.last).Seconds() * b.rate
++		if b.tokens > b.burst {
++			b.tokens = b.burst
++		}
++	}
++	b.last = now
++}
++
++// SetRate changes the speed (bytes per second, 0 = unlimited). Debt already taken is kept.
++func (b *Bucket) SetRate(rate float64) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if rate == b.rate {
++		return
++	}
++	b.advanceLocked(time.Now())
++	if b.rate <= 0 {
++		b.tokens = 0
++	}
++	b.setRateLocked(rate)
++	if rate <= 0 {
++		b.tokens = 0
++	}
++}
++
++// Rate returns the current speed in bytes per second (0 = unlimited).
++func (b *Bucket) Rate() float64 {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.rate
++}
++
++// Reserve takes n bytes from the bucket and returns how long the caller must wait.
++func (b *Bucket) Reserve(n int) time.Duration {
++	if b == nil || n <= 0 {
++		return 0
++	}
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if b.rate <= 0 {
++		return 0
++	}
++	b.advanceLocked(time.Now())
++	b.tokens -= float64(n)
++	if b.tokens >= 0 {
++		return 0
++	}
++	return time.Duration(-b.tokens / b.rate * float64(time.Second))
++}
++
++// Wait takes n bytes and sleeps as long as needed (or until ctx is done).
++func (b *Bucket) Wait(ctx context.Context, n int) {
++	d := b.Reserve(n)
++	if d <= 0 {
++		return
++	}
++	t := time.NewTimer(d)
++	defer t.Stop()
++	if ctx == nil {
++		<-t.C
++		return
++	}
++	select {
++	case <-t.C:
++	case <-ctx.Done():
++	}
++}
++
++// Chunk is the largest piece a writer should send at once (~50 ms of speed, at least 16 KiB) so a slow user still
++// gets a smooth stream instead of long pauses.
++func (b *Bucket) Chunk() int {
++	r := b.Rate()
++	c := int(r / 20)
++	if c < 16*1024 {
++		c = 16 * 1024
++	}
++	return c
++}
+diff --git a/common/neospeed/neospeed_test.go b/common/neospeed/neospeed_test.go
+new file mode 100644
+index 0000000..5b147cb
+--- /dev/null
++++ b/common/neospeed/neospeed_test.go
+@@ -0,0 +1,133 @@
++package neospeed
++
++import (
++	"context"
++	"math"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// pump moves bytes through the bucket in chunks for d and returns the measured rate in bytes per second, ignoring
++// the initial burst.
++func pump(b *Bucket, workers int, chunk int, d time.Duration) float64 {
++	var moved int64
++	var wg sync.WaitGroup
++	start := time.Now()
++	stop := start.Add(d)
++	for i := 0; i < workers; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for time.Now().Before(stop) {
++				b.Wait(context.Background(), chunk)
++				atomic.AddInt64(&moved, int64(chunk))
++			}
++		}()
++	}
++	wg.Wait()
++	return float64(moved) / time.Since(start).Seconds()
++}
++
++func near(got, want, tol float64) bool {
++	return math.Abs(got-want) <= want*tol
++}
++
++func TestRateWithinTenPercent(t *testing.T) {
++	rate := MbpsToBytes(8) // 1 MB/s
++	b := NewBucket(rate)
++	b.Reserve(int(b.burst)) // spend the burst so the measurement is the steady rate
++	got := pump(b, 1, 16*1024, 2*time.Second)
++	if !near(got, rate, 0.10) {
++		t.Fatalf("rate %.0f B/s, want %.0f ±10%%", got, rate)
++	}
++}
++
++func TestSharedBetweenGoroutines(t *testing.T) {
++	rate := MbpsToBytes(4) // 500 kB/s for all workers together
++	b := NewBucket(rate)
++	b.Reserve(int(b.burst))
++	got := pump(b, 10, 8*1024, 2*time.Second)
++	if !near(got, rate, 0.10) {
++		t.Fatalf("10 goroutines together got %.0f B/s, want %.0f ±10%%", got, rate)
++	}
++}
++
++func TestBurstAboutOneSecond(t *testing.T) {
++	rate := MbpsToBytes(8)
++	b := NewBucket(rate)
++	if d := b.Reserve(int(rate)); d != 0 {
++		t.Fatalf("first second of burst should not wait, waited %v", d)
++	}
++	if d := b.Reserve(int(rate / 2)); d < 400*time.Millisecond || d > 600*time.Millisecond {
++		t.Fatalf("after the burst half a second of data should wait ~0.5 s, got %v", d)
++	}
++}
++
++func TestZeroIsUnlimited(t *testing.T) {
++	b := NewBucket(0)
++	start := time.Now()
++	for i := 0; i < 100000; i++ {
++		b.Wait(context.Background(), 1<<20)
++	}
++	if time.Since(start) > 500*time.Millisecond {
++		t.Fatal("unlimited bucket waited")
++	}
++	SetLevels(map[uint32]Rate{0: {}, 5: {Up: 100, Down: 0}})
++	if ForUser("nolimit@x", 0) != nil {
++		t.Fatal("level without speed must not be limited")
++	}
++	if ForUser("", 5) != nil {
++		t.Fatal("user without email must not be limited")
++	}
++	l := ForUser("half@x", 5)
++	if l == nil || l.Up.Rate() != 100 || l.Down.Rate() != 0 {
++		t.Fatalf("level 5 = up 100 B/s, down unlimited, got %+v", l)
++	}
++}
++
++func TestChangingUserLimit(t *testing.T) {
++	SetLevels(map[uint32]Rate{21: {Up: MbpsToBytes(20), Down: MbpsToBytes(20)}, 22: {Up: MbpsToBytes(1), Down: MbpsToBytes(1)}})
++	a := ForUser("change@x", 21)
++	if a == nil || a.Down.Rate() != MbpsToBytes(20) {
++		t.Fatal("level 21 = 20 Mbps")
++	}
++	// same user, other connection: same buckets
++	if b := ForUser("change@x", 21); b != a {
++		t.Fatal("connections of one user must share the limiter")
++	}
++	if other := ForUser("other@x", 21); other == a {
++		t.Fatal("other users have their own limiter")
++	}
++	// re-added with the slow level: the shared buckets slow down for connections already open
++	if b := ForUser("change@x", 22); b != a || a.Down.Rate() != MbpsToBytes(1) || a.Up.Rate() != MbpsToBytes(1) {
++		t.Fatal("level change must update the shared buckets")
++	}
++	a.Down.Reserve(int(a.Down.burst))
++	got := pump(a.Down, 2, 4*1024, 2*time.Second)
++	if !near(got, MbpsToBytes(1), 0.10) {
++		t.Fatalf("after change got %.0f B/s, want 125000 ±10%%", got)
++	}
++	// moved to an unlimited level: open connections are no longer limited
++	if ForUser("change@x", 0) != nil || a.Down.Rate() != 0 {
++		t.Fatal("unlimited level must lift the limit")
++	}
++	// the table can change (new config): level 21 now 10 Mbps
++	SetLevels(map[uint32]Rate{21: {Up: MbpsToBytes(10), Down: MbpsToBytes(10)}})
++	if l := ForUser("change@x", 21); l == nil || l.Down.Rate() != MbpsToBytes(10) {
++		t.Fatal("new speed table must apply")
++	}
++}
++
++func TestWaitStopsWithContext(t *testing.T) {
++	b := NewBucket(1000)
++	b.Reserve(1000)
++	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
++	defer cancel()
++	start := time.Now()
++	b.Wait(ctx, 1000000) // would be ~1000 s
++	if time.Since(start) > time.Second {
++		t.Fatal("Wait must return when the connection's context ends")
++	}
++}
+diff --git a/core/core.go b/core/core.go
+index 805cc8c..f3edfd4 100644
+--- a/core/core.go
++++ b/core/core.go
+@@ -24,7 +24,7 @@ var (
+ )
+ 
+ var (
+-	build    = "Custom"
++	build    = "neo-speed1" // xray-neo (NeoPanel patch): per-user speed limit, see common/neospeed
+ 	codename = "Xray, Penetrates Everything."
+ 	intro    = "A unified platform for anti-censorship."
+ )
+diff --git a/infra/conf/policy.go b/infra/conf/policy.go
+index 1182766..b4ca852 100644
+--- a/infra/conf/policy.go
++++ b/infra/conf/policy.go
+@@ -2,6 +2,7 @@ package conf
+ 
+ import (
+ 	"github.com/xtls/xray-core/app/policy"
++	"github.com/xtls/xray-core/common/neospeed"
+ )
+ 
+ type Policy struct {
+@@ -13,6 +14,9 @@ type Policy struct {
+ 	StatsUserDownlink bool    `json:"statsUserDownlink"`
+ 	StatsUserOnline   bool    `json:"statsUserOnline"`
+ 	BufferSize        *int32  `json:"bufferSize"`
++	// xray-neo: speed limit per user of this level (Mbps, 0 = unlimited); not in the protobuf, see common/neospeed
++	UplinkMbps   float64 `json:"uplinkMbps"`
++	DownlinkMbps float64 `json:"downlinkMbps"`
+ }
+ 
+ func (t *Policy) Build() (*policy.Policy, error) {
+@@ -77,8 +81,10 @@ type PolicyConfig struct {
+ 
+ func (c *PolicyConfig) Build() (*policy.Config, error) {
+ 	levels := make(map[uint32]*policy.Policy)
++	speeds := make(map[uint32]neospeed.Rate)
+ 	for l, p := range c.Levels {
+ 		if p != nil {
++			speeds[l] = neospeed.Rate{Up: neospeed.MbpsToBytes(p.UplinkMbps), Down: neospeed.MbpsToBytes(p.DownlinkMbps)}
+ 			pp, err := p.Build()
+ 			if err != nil {
+ 				return nil, err
+@@ -86,6 +92,7 @@ func (c *PolicyConfig) Build() (*policy.Config, error) {
+ 			levels[l] = pp
+ 		}
+ 	}
++	neospeed.SetLevels(speeds)
+ 	config := &policy.Config{
+ 		Level: levels,
+ 	}

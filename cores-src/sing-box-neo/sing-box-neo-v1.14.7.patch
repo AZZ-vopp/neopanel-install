@@ -1,0 +1,2107 @@
+diff --git a/box.go b/box.go
+index 7d77557..3a33098 100644
+--- a/box.go
++++ b/box.go
+@@ -25,6 +25,7 @@ import (
+ 	"github.com/sagernet/sing-box/experimental/cachefile"
+ 	"github.com/sagernet/sing-box/experimental/clashmode"
+ 	"github.com/sagernet/sing-box/experimental/deprecated"
++	"github.com/sagernet/sing-box/experimental/neo"
+ 	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-box/option"
+ 	"github.com/sagernet/sing-box/protocol/direct"
+@@ -240,6 +241,15 @@ func New(options Options) (*Box, error) {
+ 	if err != nil {
+ 		return nil, E.Cause(err, "initialize router")
+ 	}
++	// sing-box-neo (NeoPanel patch): per-user counters / speed limit / online IPs / blocks + local API, only with NEO_API
++	neoService, err := neo.New(ctx, logFactory.NewLogger("neo"))
++	if err != nil {
++		return nil, E.Cause(err, "initialize neo")
++	}
++	if neoService != nil {
++		router.AppendTracker(neoService.Tracker())
++		internalServices = append(internalServices, neoService)
++	}
+ 	if needClashAPI || needAPIService || options.PlatformLogWriter != nil {
+ 		trafficManager := trafficcontrol.NewManager()
+ 		service.MustRegisterPtr(ctx, trafficManager)
+diff --git a/experimental/neo/api.go b/experimental/neo/api.go
+new file mode 100644
+index 0000000..6cd8f19
+--- /dev/null
++++ b/experimental/neo/api.go
+@@ -0,0 +1,250 @@
++package neo
++
++import (
++	"context"
++	"crypto/sha256"
++	"crypto/subtle"
++	"encoding/json"
++	"errors"
++	"io"
++	"net"
++	"net/http"
++	"net/netip"
++	"os"
++	"sort"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/log"
++	E "github.com/sagernet/sing/common/exceptions"
++	"github.com/sagernet/sing/service"
++)
++
++// Environment variables (set by the NeoPanel agent in a systemd drop-in; the config file stays official).
++const (
++	EnvAPI    = "NEO_API"        // 127.0.0.1:<port> — turns neo on
++	EnvSecret = "NEO_API_SECRET" // required with NEO_API
++	EnvState  = "NEO_STATE"      // optional JSON file: {"speeds": {"u1": 5}, "blocks": {"u1": ["1.2.3.4"]}}
++)
++
++const maxBody = 64 << 20
++
++// State is the NEO_STATE file: what the agent last pushed, so limits and blocks hold from the first connection
++// after a (re)start.
++type State struct {
++	Speeds map[string]float64  `json:"speeds"`
++	Blocks map[string][]string `json:"blocks"`
++}
++
++// Service is the neo part of a running box: the connection tracker and the local API.
++type Service struct {
++	ctx      context.Context
++	logger   log.ContextLogger
++	reg      *Registry
++	listen   string
++	secret   [32]byte
++	server   *http.Server
++	updateMu sync.Mutex
++}
++
++// New returns nil when NEO_API is not set (official behaviour). The API only listens on a loopback address and
++// requires NEO_API_SECRET.
++func New(ctx context.Context, logger log.ContextLogger) (*Service, error) {
++	listen := strings.TrimSpace(os.Getenv(EnvAPI))
++	if listen == "" {
++		return nil, nil
++	}
++	host, _, err := net.SplitHostPort(listen)
++	if err != nil {
++		return nil, E.Cause(err, EnvAPI)
++	}
++	if a, err := netip.ParseAddr(host); err != nil || !a.IsLoopback() {
++		return nil, E.New(EnvAPI, " must be a loopback address (127.0.0.1:port), got ", listen)
++	}
++	secret := os.Getenv(EnvSecret)
++	if len(secret) < 16 {
++		return nil, E.New(EnvSecret, " must be set (at least 16 characters) when ", EnvAPI, " is set")
++	}
++	s := &Service{ctx: ctx, logger: logger, reg: NewRegistry(), listen: listen, secret: sha256.Sum256([]byte(secret))}
++	if path := os.Getenv(EnvState); path != "" {
++		if err := s.loadState(path); err != nil {
++			// a broken state file must not keep the node down: start without limits, the agent pushes them again
++			logger.Warn("neo: state file ", path, ": ", err)
++		}
++	}
++	return s, nil
++}
++
++func (s *Service) loadState(path string) error {
++	b, err := os.ReadFile(path)
++	if err != nil {
++		if errors.Is(err, os.ErrNotExist) {
++			return nil
++		}
++		return err
++	}
++	var st State
++	if err := json.Unmarshal(b, &st); err != nil {
++		return err
++	}
++	s.reg.SetSpeeds(st.Speeds)
++	s.reg.SetBlocks(st.Blocks)
++	return nil
++}
++
++// Tracker is appended to the router.
++func (s *Service) Tracker() adapter.ConnectionTracker { return Tracker{s.reg} }
++
++func (s *Service) Name() string { return "neo" }
++
++func (s *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
++	switch stage {
++	case adapter.StartStateInitialize:
++		current.Store(s.reg)
++		scope.Add(func() error {
++			current.CompareAndSwap(s.reg, nil)
++			return nil
++		})
++	case adapter.StartStatePostStart:
++		ln, err := net.Listen("tcp", s.listen)
++		if err != nil {
++			return E.Cause(err, "neo api listen ", s.listen)
++		}
++		s.server = &http.Server{Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, WriteTimeout: time.Minute}
++		go func() {
++			if err := s.server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
++				s.logger.Error("neo api: ", err)
++			}
++		}()
++		scope.Add(s.server.Close)
++		s.logger.Info("neo api listening at ", s.listen)
++	}
++	return nil
++}
++
++func (s *Service) authorized(r *http.Request) bool {
++	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
++	if !ok {
++		return false
++	}
++	h := sha256.Sum256([]byte(got))
++	return subtle.ConstantTimeCompare(h[:], s.secret[:]) == 1
++}
++
++func writeJSON(w http.ResponseWriter, code int, v any) {
++	w.Header().Set("Content-Type", "application/json")
++	w.Header().Set("Cache-Control", "no-store")
++	w.WriteHeader(code)
++	_ = json.NewEncoder(w).Encode(v)
++}
++
++func fail(w http.ResponseWriter, code int, msg string) {
++	writeJSON(w, code, map[string]any{"ok": false, "error": msg})
++}
++
++func readBody(r *http.Request, v any) error {
++	b, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, maxBody))
++	if err != nil {
++		return err
++	}
++	return json.Unmarshal(b, v)
++}
++
++func (s *Service) handler() http.Handler {
++	mux := http.NewServeMux()
++	mux.HandleFunc("GET /neo/status", s.status)
++	mux.HandleFunc("GET /neo/traffic", func(w http.ResponseWriter, r *http.Request) {
++		reset := r.URL.Query().Get("reset") == "1"
++		users := map[string]map[string]int64{}
++		for u, v := range s.reg.Traffic(reset) {
++			users[u] = map[string]int64{"up": v[0], "down": v[1]}
++		}
++		writeJSON(w, 200, map[string]any{"users": users})
++	})
++	mux.HandleFunc("GET /neo/online", func(w http.ResponseWriter, r *http.Request) {
++		users := s.reg.Online()
++		for _, ips := range users {
++			sort.Strings(ips)
++		}
++		writeJSON(w, 200, map[string]any{"users": users})
++	})
++	mux.HandleFunc("PUT /neo/speeds", func(w http.ResponseWriter, r *http.Request) {
++		var m map[string]float64
++		if err := readBody(r, &m); err != nil {
++			fail(w, 400, "speeds: "+err.Error())
++			return
++		}
++		writeJSON(w, 200, map[string]any{"ok": true, "users": len(m), "closed": s.reg.SetSpeeds(m)})
++	})
++	mux.HandleFunc("PUT /neo/blocks", func(w http.ResponseWriter, r *http.Request) {
++		var m map[string][]string
++		if err := readBody(r, &m); err != nil {
++			fail(w, 400, "blocks: "+err.Error())
++			return
++		}
++		writeJSON(w, 200, map[string]any{"ok": true, "users": len(m), "closed": s.reg.SetBlocks(m)})
++	})
++	mux.HandleFunc("PUT /neo/users/{tag}", s.putUsers)
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if !s.authorized(r) {
++			fail(w, 401, "unauthorized")
++			return
++		}
++		mux.ServeHTTP(w, r)
++	})
++}
++
++func (s *Service) inbounds() adapter.InboundManager {
++	return service.FromContext[adapter.InboundManager](s.ctx)
++}
++
++func (s *Service) status(w http.ResponseWriter, _ *http.Request) {
++	var list []map[string]any
++	if m := s.inbounds(); m != nil {
++		for _, ib := range m.Inbounds() {
++			_, hot := ib.(UserUpdater)
++			list = append(list, map[string]any{"tag": ib.Tag(), "type": ib.Type(), "hot": hot})
++		}
++	}
++	users, speeds, blocks := s.reg.Counts()
++	writeJSON(w, 200, map[string]any{"version": C.Version, "inbounds": list, "users": users, "speeds": speeds, "blocks": blocks})
++}
++
++// PUT /neo/users/{tag} — body: the inbound's "users" array exactly as in the config file. Other users' open
++// connections are not touched; removed users (and users whose credentials changed) are disconnected.
++func (s *Service) putUsers(w http.ResponseWriter, r *http.Request) {
++	tag := r.PathValue("tag")
++	m := s.inbounds()
++	if m == nil {
++		fail(w, 503, "inbound manager not ready")
++		return
++	}
++	ib, ok := m.Get(tag)
++	if !ok {
++		fail(w, 404, "no inbound "+tag)
++		return
++	}
++	up, ok := ib.(UserUpdater)
++	if !ok {
++		fail(w, 409, "inbound type "+ib.Type()+" cannot replace users without a restart")
++		return
++	}
++	raw, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, maxBody))
++	if err != nil {
++		fail(w, 400, err.Error())
++		return
++	}
++	s.updateMu.Lock()
++	defer s.updateMu.Unlock()
++	prev, next, err := up.NeoUpdateUsers(raw)
++	if err != nil {
++		fail(w, 400, "users: "+err.Error())
++		return
++	}
++	added, removed, closed := s.reg.UsersReplaced(tag, prev, next)
++	s.logger.Info("neo: ", tag, " users +", added, " -", removed, " (", len(next), " now, ", closed, " connections closed)")
++	writeJSON(w, 200, map[string]any{"ok": true, "users": len(next), "added": added, "removed": removed, "closed": closed})
++}
+diff --git a/experimental/neo/bucket.go b/experimental/neo/bucket.go
+new file mode 100644
+index 0000000..3e1d015
+--- /dev/null
++++ b/experimental/neo/bucket.go
+@@ -0,0 +1,140 @@
++package neo
++
++// Token bucket of the per-user speed limit — the same algorithm as xray-neo (scripts/xray-neo, common/neospeed):
++// one bucket per direction and user, shared by all of that user's connections, ~1 s of burst, 0 = unlimited.
++
++import (
++	"sync"
++	"time"
++)
++
++// BurstSeconds is how much unused speed a bucket may save up (~1 s worth).
++const BurstSeconds = 1.0
++
++// MbpsToBytes converts megabits per second (10^6 bit/s) to bytes per second.
++func MbpsToBytes(mbps float64) float64 {
++	if mbps <= 0 {
++		return 0
++	}
++	return mbps * 1e6 / 8
++}
++
++// Bucket is a token bucket that may go into debt: a caller takes the bytes it moved and sleeps until the bucket is
++// back at zero. Safe for concurrent use; all callers together get the configured rate.
++type Bucket struct {
++	mu     sync.Mutex
++	rate   float64 // bytes per second, 0 = unlimited
++	burst  float64
++	tokens float64
++	last   time.Time
++}
++
++// NewBucket returns a bucket with the given rate (bytes per second), starting full.
++func NewBucket(rate float64) *Bucket {
++	b := &Bucket{last: time.Now()}
++	b.setRateLocked(rate)
++	b.tokens = b.burst
++	return b
++}
++
++func (b *Bucket) setRateLocked(rate float64) {
++	if rate < 0 {
++		rate = 0
++	}
++	b.rate = rate
++	b.burst = rate * BurstSeconds
++	if b.tokens > b.burst {
++		b.tokens = b.burst
++	}
++}
++
++func (b *Bucket) advanceLocked(now time.Time) {
++	if b.rate > 0 {
++		b.tokens += now.Sub(b.last).Seconds() * b.rate
++		if b.tokens > b.burst {
++			b.tokens = b.burst
++		}
++	}
++	b.last = now
++}
++
++// SetRate changes the speed (bytes per second, 0 = unlimited). Debt already taken is kept.
++func (b *Bucket) SetRate(rate float64) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if rate == b.rate {
++		return
++	}
++	b.advanceLocked(time.Now())
++	if b.rate <= 0 {
++		b.tokens = 0
++	}
++	b.setRateLocked(rate)
++	if rate <= 0 {
++		b.tokens = 0
++	}
++}
++
++// Rate returns the current speed in bytes per second (0 = unlimited).
++func (b *Bucket) Rate() float64 {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.rate
++}
++
++// Reserve takes n bytes from the bucket and returns how long the caller must wait.
++func (b *Bucket) Reserve(n int) time.Duration {
++	if b == nil || n <= 0 {
++		return 0
++	}
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if b.rate <= 0 {
++		return 0
++	}
++	b.advanceLocked(time.Now())
++	b.tokens -= float64(n)
++	if b.tokens >= 0 {
++		return 0
++	}
++	return time.Duration(-b.tokens / b.rate * float64(time.Second))
++}
++
++// Wait takes n bytes and sleeps as long as needed, or until done is closed (the connection ended).
++func (b *Bucket) Wait(done <-chan struct{}, n int) {
++	d := b.Reserve(n)
++	if d <= 0 {
++		return
++	}
++	t := time.NewTimer(d)
++	defer t.Stop()
++	select {
++	case <-t.C:
++	case <-done:
++	}
++}
++
++// Chunk is the largest piece a writer should send at once (~50 ms of speed, at least 16 KiB) so a slow user still
++// gets a smooth stream instead of long pauses.
++func (b *Bucket) Chunk() int {
++	c := int(b.Rate() / 20)
++	if c < 16*1024 {
++		c = 16 * 1024
++	}
++	return c
++}
++
++// Limiter holds the two buckets of one user.
++type Limiter struct {
++	Up   *Bucket
++	Down *Bucket
++}
++
++func newLimiter(rate float64) *Limiter {
++	return &Limiter{Up: NewBucket(rate), Down: NewBucket(rate)}
++}
++
++func (l *Limiter) setRate(rate float64) {
++	l.Up.SetRate(rate)
++	l.Down.SetRate(rate)
++}
+diff --git a/experimental/neo/neo.go b/experimental/neo/neo.go
+new file mode 100644
+index 0000000..dd37b3b
+--- /dev/null
++++ b/experimental/neo/neo.go
+@@ -0,0 +1,483 @@
++// Package neo is sing-box-neo, the NeoPanel patch (not part of upstream sing-box): per-user traffic counters, a
++// per-user speed limit, the source IPs each user is online from, per-user blocked IPs, and replacing the users of an
++// inbound without a restart — through a small HTTP API on 127.0.0.1 (api.go).
++//
++// The config file stays in the official format: everything neo-specific comes from environment variables
++// (NEO_API, NEO_API_SECRET, NEO_STATE). Without NEO_API nothing here is active and the binary behaves like the
++// official build.
++package neo
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-tun"
++	"github.com/sagernet/sing/common"
++	"github.com/sagernet/sing/common/buf"
++	"github.com/sagernet/sing/common/bufio"
++	E "github.com/sagernet/sing/common/exceptions"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// OnlineLinger is how long a source IP still counts as online after its last connection closed.
++const OnlineLinger = 90 * time.Second
++
++type ipState struct {
++	open int
++	last time.Time
++}
++
++type userState struct {
++	up, down atomic.Int64
++	limiter  *Limiter
++	conns    map[*tracked]struct{}
++	ips      map[string]*ipState
++}
++
++// Registry is the state of all users. One per process (the running box).
++type Registry struct {
++	mu     sync.Mutex
++	users  map[string]*userState
++	speeds map[string]float64             // user -> Mbps (each direction), only users with a limit
++	blocks map[string]map[string]struct{} // user -> blocked source IPs
++	// inbound tag -> users allowed (only inbounds whose list was replaced through the API): a user removed there
++	// is refused even on a session it authenticated earlier (QUIC protocols keep the session)
++	active map[string]map[string]struct{}
++	now    func() time.Time
++}
++
++func NewRegistry() *Registry {
++	return &Registry{
++		users:  map[string]*userState{},
++		speeds: map[string]float64{},
++		blocks: map[string]map[string]struct{}{},
++		active: map[string]map[string]struct{}{},
++		now:    time.Now,
++	}
++}
++
++// current is the registry of the running box (nil = neo off).
++var current atomic.Pointer[Registry]
++
++func sourceIP(m *adapter.InboundContext) string {
++	a := m.Source.Addr
++	if !a.IsValid() {
++		return ""
++	}
++	return a.Unmap().String()
++}
++
++func (r *Registry) userLocked(name string) *userState {
++	u := r.users[name]
++	if u == nil {
++		u = &userState{conns: map[*tracked]struct{}{}, ips: map[string]*ipState{}}
++		r.users[name] = u
++	}
++	return u
++}
++
++// Admit is called by the router for every connection before it is routed: a user removed from the inbound
++// through the API, or a blocked source IP of the user, is rejected. The IP counts as online even when rejected
++// (a device over the limit that keeps retrying stays the newest one, as on Xray).
++func Admit(m *adapter.InboundContext) error {
++	r := current.Load()
++	if r == nil || m.User == "" {
++		return nil
++	}
++	return r.admit(m.Inbound, m.User, sourceIP(m))
++}
++
++func (r *Registry) admit(inbound, user, ip string) error {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	u := r.userLocked(user)
++	if ip != "" {
++		s := u.ips[ip]
++		if s == nil {
++			s = &ipState{}
++			u.ips[ip] = s
++		}
++		s.last = r.now()
++	}
++	if set, ok := r.active[inbound]; ok {
++		if _, in := set[user]; !in {
++			return E.New("neo: user ", user, " is no longer on ", inbound)
++		}
++	}
++	if _, blocked := r.blocks[user][ip]; blocked && ip != "" {
++		return E.New("neo: device ", ip, " of ", user, " is blocked")
++	}
++	return nil
++}
++
++// tracked is one routed connection of a user: it keeps the online IP count and can be closed by the API.
++type tracked struct {
++	r       *Registry
++	user    string
++	inbound string
++	ip      string
++	limited bool
++	closer  func() error
++	once    sync.Once
++	done    chan struct{}
++}
++
++func (r *Registry) join(m *adapter.InboundContext) (*tracked, *userState, *Limiter) {
++	t := &tracked{r: r, user: m.User, inbound: m.Inbound, ip: sourceIP(m), done: make(chan struct{})}
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	u := r.userLocked(m.User)
++	u.conns[t] = struct{}{}
++	if t.ip != "" {
++		s := u.ips[t.ip]
++		if s == nil {
++			s = &ipState{}
++			u.ips[t.ip] = s
++		}
++		s.open++
++		s.last = r.now()
++	}
++	var l *Limiter
++	if mbps := r.speeds[m.User]; mbps > 0 {
++		if u.limiter == nil {
++			u.limiter = newLimiter(MbpsToBytes(mbps))
++		}
++		u.limiter.setRate(MbpsToBytes(mbps))
++		l = u.limiter
++		t.limited = true
++	}
++	return t, u, l
++}
++
++func (t *tracked) close() error {
++	var err error
++	t.once.Do(func() {
++		close(t.done)
++		r := t.r
++		r.mu.Lock()
++		if u := r.users[t.user]; u != nil {
++			delete(u.conns, t)
++			if s := u.ips[t.ip]; s != nil {
++				s.open--
++				s.last = r.now()
++			}
++		}
++		r.mu.Unlock()
++		if t.closer != nil {
++			err = t.closer()
++		}
++	})
++	return err
++}
++
++// kickLocked collects the connections of a user (on one inbound, or on all when inbound is "") that match.
++func (r *Registry) kickLocked(user, inbound string, match func(*tracked) bool) []*tracked {
++	u := r.users[user]
++	if u == nil {
++		return nil
++	}
++	var out []*tracked
++	for t := range u.conns {
++		if (inbound == "" || t.inbound == inbound) && (match == nil || match(t)) {
++			out = append(out, t)
++		}
++	}
++	return out
++}
++
++func closeAll(list []*tracked) int {
++	for _, t := range list {
++		_ = t.close()
++	}
++	return len(list)
++}
++
++// ---------------------------------------------------------------------------------------------- tracker
++
++// Tracker counts, limits and tracks every routed connection of a user (router.AppendTracker).
++type Tracker struct{ r *Registry }
++
++var _ adapter.ConnectionTracker = Tracker{}
++
++func (k Tracker) RoutedConnection(_ context.Context, conn net.Conn, m adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) net.Conn {
++	if m.User == "" {
++		return conn
++	}
++	t, u, l := k.r.join(&m)
++	inner := conn
++	if l != nil {
++		inner = &limitConn{Conn: conn, l: l, done: t.done}
++	}
++	c := &trackedConn{ExtendedConn: bufio.NewInt64CounterConn(inner, []*atomic.Int64{&u.up}, []*atomic.Int64{&u.down}), t: t}
++	t.closer = c.ExtendedConn.Close
++	return c
++}
++
++func (k Tracker) RoutedPacketConnection(_ context.Context, conn N.PacketConn, m adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) N.PacketConn {
++	if m.User == "" {
++		return conn
++	}
++	t, u, l := k.r.join(&m)
++	inner := conn
++	if l != nil {
++		inner = &limitPacketConn{PacketConn: conn, l: l, done: t.done}
++	}
++	c := &trackedPacketConn{PacketConn: bufio.NewInt64CounterPacketConn(inner, []*atomic.Int64{&u.up}, nil, []*atomic.Int64{&u.down}, nil), t: t}
++	t.closer = c.PacketConn.Close
++	return c
++}
++
++// RoutedFlow: TUN flows have no user (inbound users only exist on proxy protocols).
++func (k Tracker) RoutedFlow(_ context.Context, _ adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) tun.FlowTracker {
++	return nil
++}
++
++type trackedConn struct {
++	N.ExtendedConn
++	t *tracked
++}
++
++func (c *trackedConn) Close() error            { return c.t.close() }
++func (c *trackedConn) Upstream() any           { return c.ExtendedConn }
++func (c *trackedConn) ReaderReplaceable() bool { return true }
++func (c *trackedConn) WriterReplaceable() bool { return true }
++
++type trackedPacketConn struct {
++	N.PacketConn
++	t *tracked
++}
++
++func (c *trackedPacketConn) Close() error            { return c.t.close() }
++func (c *trackedPacketConn) Upstream() any           { return c.PacketConn }
++func (c *trackedPacketConn) ReaderReplaceable() bool { return true }
++func (c *trackedPacketConn) WriterReplaceable() bool { return true }
++
++// limitConn applies the user's shared buckets. It has no Upstream(): copy loops cannot look past it (no splice,
++// no vectorised shortcuts), so every byte goes through Read / Write. Read = from the client (upload).
++type limitConn struct {
++	net.Conn
++	l    *Limiter
++	done chan struct{}
++}
++
++func (c *limitConn) Read(p []byte) (int, error) {
++	n, err := c.Conn.Read(p)
++	if n > 0 {
++		c.l.Up.Wait(c.done, n)
++	}
++	return n, err
++}
++
++func (c *limitConn) Write(p []byte) (int, error) {
++	written := 0
++	for len(p) > 0 {
++		chunk := c.l.Down.Chunk()
++		if chunk > len(p) {
++			chunk = len(p)
++		}
++		c.l.Down.Wait(c.done, chunk)
++		n, err := c.Conn.Write(p[:chunk])
++		written += n
++		if err != nil {
++			return written, err
++		}
++		p = p[chunk:]
++	}
++	return written, nil
++}
++
++// The inbound learns the outcome of the outbound dial through the routed connection (AnyTLS then sends SYNACK, which
++// mihomo waits for): limitConn has no Upstream(), so it passes these reports on itself.
++func (c *limitConn) HandshakeSuccess() error {
++	if h, ok := common.Cast[N.HandshakeSuccess](c.Conn); ok {
++		return h.HandshakeSuccess()
++	}
++	return nil
++}
++
++func (c *limitConn) ConnHandshakeSuccess(conn net.Conn) error {
++	return N.ReportConnHandshakeSuccess(c.Conn, conn)
++}
++
++func (c *limitConn) HandshakeFailure(err error) error {
++	if h, ok := common.Cast[N.HandshakeFailure](c.Conn); ok {
++		return h.HandshakeFailure(err)
++	}
++	return nil
++}
++
++type limitPacketConn struct {
++	N.PacketConn
++	l    *Limiter
++	done chan struct{}
++}
++
++func (c *limitPacketConn) ReadPacket(b *buf.Buffer) (M.Socksaddr, error) {
++	dst, err := c.PacketConn.ReadPacket(b)
++	if err == nil {
++		c.l.Up.Wait(c.done, b.Len())
++	}
++	return dst, err
++}
++
++func (c *limitPacketConn) WritePacket(b *buf.Buffer, dst M.Socksaddr) error {
++	c.l.Down.Wait(c.done, b.Len())
++	return c.PacketConn.WritePacket(b, dst)
++}
++
++func (c *limitPacketConn) HandshakeSuccess() error {
++	if h, ok := common.Cast[N.HandshakeSuccess](c.PacketConn); ok {
++		return h.HandshakeSuccess()
++	}
++	return nil
++}
++
++func (c *limitPacketConn) PacketConnHandshakeSuccess(conn net.PacketConn) error {
++	return N.ReportPacketConnHandshakeSuccess(c.PacketConn, conn)
++}
++
++func (c *limitPacketConn) HandshakeFailure(err error) error {
++	if h, ok := common.Cast[N.HandshakeFailure](c.PacketConn); ok {
++		return h.HandshakeFailure(err)
++	}
++	return nil
++}
++
++// ---------------------------------------------------------------------------------------------- state changes
++
++// Traffic returns (and with reset sets to zero) the bytes each user moved: up = from the client.
++func (r *Registry) Traffic(reset bool) map[string][2]int64 {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	out := map[string][2]int64{}
++	for name, u := range r.users {
++		var up, down int64
++		if reset {
++			up, down = u.up.Swap(0), u.down.Swap(0)
++		} else {
++			up, down = u.up.Load(), u.down.Load()
++		}
++		if up > 0 || down > 0 {
++			out[name] = [2]int64{up, down}
++		}
++	}
++	return out
++}
++
++// Online returns the source IPs each user has a connection from, or had one within OnlineLinger. Users with
++// nothing left (no connection, no recent IP, nothing to count, no limiter) are forgotten.
++func (r *Registry) Online() map[string][]string {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	cut := r.now().Add(-OnlineLinger)
++	out := map[string][]string{}
++	for name, u := range r.users {
++		for ip, s := range u.ips {
++			if s.open > 0 || s.last.After(cut) {
++				out[name] = append(out[name], ip)
++			} else {
++				delete(u.ips, ip)
++			}
++		}
++		if len(u.ips) == 0 && len(u.conns) == 0 && u.up.Load() == 0 && u.down.Load() == 0 && u.limiter == nil {
++			delete(r.users, name)
++		}
++	}
++	return out
++}
++
++// SetSpeeds replaces the speed table (user -> Mbps). Shared buckets of open connections follow at once; a user
++// who had no limit gets one only on new connections, so their unlimited connections are closed (the app
++// reconnects within a second, now limited). Returns how many connections were closed.
++func (r *Registry) SetSpeeds(m map[string]float64) int {
++	next := map[string]float64{}
++	for u, v := range m {
++		if v > 0 {
++			next[u] = v
++		}
++	}
++	r.mu.Lock()
++	var kick []*tracked
++	r.speeds = next
++	for name, u := range r.users {
++		mbps := next[name]
++		if u.limiter != nil {
++			u.limiter.setRate(MbpsToBytes(mbps))
++		}
++		if mbps > 0 {
++			kick = append(kick, r.kickLocked(name, "", func(t *tracked) bool { return !t.limited })...)
++		}
++	}
++	r.mu.Unlock()
++	return closeAll(kick)
++}
++
++// SetBlocks replaces the blocked source IPs (user -> IPs) and closes the open connections from them.
++func (r *Registry) SetBlocks(m map[string][]string) int {
++	next := map[string]map[string]struct{}{}
++	for u, ips := range m {
++		for _, ip := range ips {
++			a, err := netip.ParseAddr(ip)
++			if err != nil {
++				continue
++			}
++			if next[u] == nil {
++				next[u] = map[string]struct{}{}
++			}
++			next[u][a.Unmap().String()] = struct{}{}
++		}
++	}
++	r.mu.Lock()
++	r.blocks = next
++	var kick []*tracked
++	for name, set := range next {
++		kick = append(kick, r.kickLocked(name, "", func(t *tracked) bool { _, b := set[t.ip]; return b })...)
++	}
++	r.mu.Unlock()
++	return closeAll(kick)
++}
++
++// UsersReplaced records the new users of an inbound and closes the connections of users that are gone or whose
++// credentials changed. Returns (added, removed, closed connections).
++func (r *Registry) UsersReplaced(inbound string, prev, next []User) (int, int, int) {
++	before := map[string]string{}
++	for _, u := range prev {
++		before[u.Name] = u.Key
++	}
++	set := map[string]struct{}{}
++	now := map[string]string{}
++	for _, u := range next {
++		set[u.Name] = struct{}{}
++		now[u.Name] = u.Key
++	}
++	added, removed := 0, 0
++	for n, k := range now {
++		if b, ok := before[n]; !ok || b != k {
++			added++
++		}
++	}
++	r.mu.Lock()
++	r.active[inbound] = set
++	var kick []*tracked
++	for n, k := range before {
++		if nk, ok := now[n]; !ok || nk != k {
++			removed++
++			kick = append(kick, r.kickLocked(n, inbound, nil)...)
++		}
++	}
++	r.mu.Unlock()
++	return added, removed, closeAll(kick)
++}
++
++// Counts for the status answer.
++func (r *Registry) Counts() (users, speeds, blocks int) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	return len(r.users), len(r.speeds), len(r.blocks)
++}
+diff --git a/experimental/neo/neo_test.go b/experimental/neo/neo_test.go
+new file mode 100644
+index 0000000..dc0a36e
+--- /dev/null
++++ b/experimental/neo/neo_test.go
+@@ -0,0 +1,367 @@
++package neo
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"io"
++	"math"
++	"net"
++	"net/http/httptest"
++	"net/netip"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing/common/bufio"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++func near(got, want, tol float64) bool { return math.Abs(got-want) <= want*tol }
++
++// pump moves bytes through the bucket for d and returns the measured rate in bytes per second.
++func pump(b *Bucket, workers, chunk int, d time.Duration) float64 {
++	var moved int64
++	var wg sync.WaitGroup
++	start := time.Now()
++	stop := start.Add(d)
++	for i := 0; i < workers; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for time.Now().Before(stop) {
++				b.Wait(nil, chunk)
++				atomic.AddInt64(&moved, int64(chunk))
++			}
++		}()
++	}
++	wg.Wait()
++	return float64(moved) / time.Since(start).Seconds()
++}
++
++func TestBucketRateSharedAndBurst(t *testing.T) {
++	rate := MbpsToBytes(8) // 1 MB/s
++	b := NewBucket(rate)
++	if d := b.Reserve(int(rate)); d != 0 {
++		t.Fatalf("the first second is burst, waited %v", d)
++	}
++	if d := b.Reserve(int(rate / 2)); d < 400*time.Millisecond || d > 600*time.Millisecond {
++		t.Fatalf("after the burst half a second of data waits ~0.5 s, got %v", d)
++	}
++	b = NewBucket(rate)
++	b.Reserve(int(b.burst))
++	if got := pump(b, 10, 8*1024, 2*time.Second); !near(got, rate, 0.10) {
++		t.Fatalf("10 goroutines together got %.0f B/s, want %.0f ±10%%", got, rate)
++	}
++	free := NewBucket(0)
++	start := time.Now()
++	for i := 0; i < 100000; i++ {
++		free.Wait(nil, 1<<20)
++	}
++	if time.Since(start) > 500*time.Millisecond {
++		t.Fatal("0 = unlimited")
++	}
++	done := make(chan struct{})
++	slow := NewBucket(1000)
++	slow.Reserve(1000)
++	go func() { time.Sleep(50 * time.Millisecond); close(done) }()
++	start = time.Now()
++	slow.Wait(done, 1000000)
++	if time.Since(start) > time.Second {
++		t.Fatal("Wait must return when the connection ends")
++	}
++}
++
++func meta(user, inbound, ip string) adapter.InboundContext {
++	return adapter.InboundContext{User: user, Inbound: inbound, Source: M.SocksaddrFrom(netip.MustParseAddr(ip), 40000)}
++}
++
++// route opens a connection the way the router hands it to the outbound: the client end is returned.
++func route(t *testing.T, r *Registry, m adapter.InboundContext) (client net.Conn, routed net.Conn) {
++	t.Helper()
++	c, s := net.Pipe()
++	return c, Tracker{r}.RoutedConnection(context.Background(), s, m, nil, nil)
++}
++
++func TestCountersOnlineAndClose(t *testing.T) {
++	r := NewRegistry()
++	c1, s1 := route(t, r, meta("u1", "in-1", "1.1.1.1"))
++	c2, s2 := route(t, r, meta("u1", "in-1", "::ffff:2.2.2.2"))
++	go func() { _, _ = c1.Write(bytes.Repeat([]byte{1}, 1000)) }()
++	if _, err := io.ReadFull(s1, make([]byte, 1000)); err != nil {
++		t.Fatal(err)
++	}
++	go func() { _, _ = io.ReadFull(c2, make([]byte, 300)) }()
++	if _, err := s2.Write(bytes.Repeat([]byte{2}, 300)); err != nil {
++		t.Fatal(err)
++	}
++	if got := r.Traffic(false)["u1"]; got != [2]int64{1000, 300} {
++		t.Fatalf("u1 up/down = %v, want [1000 300]", got)
++	}
++	if got := r.Traffic(true)["u1"]; got != [2]int64{1000, 300} {
++		t.Fatalf("reset read = %v", got)
++	}
++	if len(r.Traffic(false)) != 0 {
++		t.Fatal("counters must be zero after a reset")
++	}
++	on := r.Online()["u1"]
++	if len(on) != 2 {
++		t.Fatalf("online %v, want 1.1.1.1 and 2.2.2.2 (IPv4-mapped shown as IPv4)", on)
++	}
++	_ = s1.Close()
++	_ = s2.Close()
++	_ = c1.Close()
++	_ = c2.Close()
++	// closed connections linger as online for a while, then the user is forgotten
++	if len(r.Online()["u1"]) != 2 {
++		t.Fatal("recently closed IPs still count as online")
++	}
++	r.now = func() time.Time { return time.Now().Add(OnlineLinger + time.Second) }
++	if len(r.Online()) != 0 || len(r.users) != 0 {
++		t.Fatal("old IPs and idle users are dropped")
++	}
++	// no user (TUN, mixed inbound): untouched
++	c, s := net.Pipe()
++	if (Tracker{r}).RoutedConnection(context.Background(), s, adapter.InboundContext{}, nil, nil) != s {
++		t.Fatal("connections without a user are not wrapped")
++	}
++	_ = c.Close()
++}
++
++func TestSpeedLimitSharedPerUser(t *testing.T) {
++	r := NewRegistry()
++	r.SetSpeeds(map[string]float64{"u5": 4}) // 4 Mbps = 500 kB/s for all connections of u5 together
++	var total atomic.Int64
++	var wg sync.WaitGroup
++	start := time.Now()
++	for i := 0; i < 3; i++ {
++		c, s := route(t, r, meta("u5", "in-1", "3.3.3.3"))
++		wg.Add(2)
++		go func() { // client reads its download
++			defer wg.Done()
++			n, _ := io.Copy(io.Discard, c)
++			total.Add(n)
++		}()
++		go func() { // server side pushes 600 kB
++			defer wg.Done()
++			_, _ = s.Write(make([]byte, 600_000))
++			_ = s.Close()
++		}()
++	}
++	wg.Wait()
++	got := float64(total.Load()) / time.Since(start).Seconds()
++	// 1.8 MB with 0.5 MB of burst at 500 kB/s → ~2.6 s; measured rate including the burst ~690 kB/s
++	if got > 800_000 || got < 550_000 {
++		t.Fatalf("3 connections together moved %.0f B/s, want ~690000 (500 kB/s + 1 s burst)", got)
++	}
++	if r.Traffic(false)["u5"][1] != 1_800_000 {
++		t.Fatalf("download counted %d, want 1800000", r.Traffic(false)["u5"][1])
++	}
++}
++
++func TestLimitStartsClosesUnlimitedConnections(t *testing.T) {
++	r := NewRegistry()
++	c, s := route(t, r, meta("u7", "in-1", "4.4.4.4"))
++	if r.SetSpeeds(map[string]float64{"u9": 3}) != 0 {
++		t.Fatal("other users' connections stay")
++	}
++	if n := r.SetSpeeds(map[string]float64{"u7": 3}); n != 1 {
++		t.Fatalf("u7's unlimited connection must be closed so it reconnects limited, closed %d", n)
++	}
++	if _, err := s.Write([]byte("x")); err == nil {
++		t.Fatal("closed")
++	}
++	_ = c.Close()
++	c, s = route(t, r, meta("u7", "in-1", "4.4.4.4"))
++	if !s.(*trackedConn).t.limited {
++		t.Fatal("new connection is limited")
++	}
++	// a slower tier: the open (limited) connection is kept and slowed down through the shared buckets
++	if n := r.SetSpeeds(map[string]float64{"u7": 1}); n != 0 {
++		t.Fatal("limited connections are not closed on a speed change")
++	}
++	if rate := r.users["u7"].limiter.Down.Rate(); rate != MbpsToBytes(1) {
++		t.Fatalf("shared bucket now %.0f B/s, want 125000", rate)
++	}
++	r.SetSpeeds(nil)
++	if r.users["u7"].limiter.Down.Rate() != 0 {
++		t.Fatal("no limit any more: open connections run free")
++	}
++	_ = c.Close()
++	_ = s.Close()
++}
++
++func TestBlocksAndRemovedUsers(t *testing.T) {
++	r := NewRegistry()
++	c1, s1 := route(t, r, meta("u1", "in-1", "5.5.5.5"))
++	c2, s2 := route(t, r, meta("u1", "in-1", "6.6.6.6"))
++	if n := r.SetBlocks(map[string][]string{"u1": {"6.6.6.6", "not-an-ip"}}); n != 1 {
++		t.Fatalf("one connection from the blocked device closed, got %d", n)
++	}
++	if _, err := s2.Write([]byte("x")); err == nil {
++		t.Fatal("blocked device's connection is closed")
++	}
++	if r.admit("in-1", "u1", "6.6.6.6") == nil {
++		t.Fatal("blocked device is rejected")
++	}
++	if r.admit("in-1", "u1", "5.5.5.5") != nil || r.admit("in-1", "u2", "6.6.6.6") != nil {
++		t.Fatal("other devices and other users pass")
++	}
++	if len(r.Online()["u1"]) != 2 {
++		t.Fatal("a rejected device still counts as online (it keeps trying)")
++	}
++	// users replaced: u1 changed credentials, u2 gone, u3 new
++	prev := []User{{"u1", "a"}, {"u2", "b"}}
++	c3, s3 := route(t, r, meta("u2", "in-2", "7.7.7.7"))
++	added, removed, closed := r.UsersReplaced("in-1", prev, []User{{"u1", "a2"}, {"u3", "c"}})
++	if added != 2 || removed != 2 || closed != 1 {
++		t.Fatalf("added %d removed %d closed %d, want 2 2 1 (u1's open connection on in-1)", added, removed, closed)
++	}
++	if _, open := r.users["u2"].conns[s3.(*trackedConn).t]; !open {
++		t.Fatal("u2's connection on another inbound stays open")
++	}
++	if r.admit("in-1", "u2", "8.8.8.8") == nil {
++		t.Fatal("a removed user is refused on that inbound (also on an old QUIC session)")
++	}
++	if r.admit("in-2", "u2", "8.8.8.8") != nil {
++		t.Fatal("other inbounds are not affected")
++	}
++	for _, c := range []net.Conn{c1, c2, c3, s1, s3} {
++		_ = c.Close()
++	}
++}
++
++func TestSlotsKeepIndexes(t *testing.T) {
++	type u struct{ Name, Pass string }
++	s := NewSlots([]u{{"a", "1"}, {"b", "2"}})
++	idx, prev := s.Replace([]u{{"b", "2"}, {"c", "3"}, {"a", "9"}})
++	if len(prev) != 2 || prev[0].Name != "a" {
++		t.Fatalf("prev %v", prev)
++	}
++	if idx[0] != 1 || idx[1] != 2 || idx[2] != 3 {
++		t.Fatalf("unchanged user keeps its index, new / changed users get new ones: %v", idx)
++	}
++	if s.Get(0) != (u{"a", "1"}) || s.Get(3) != (u{"a", "9"}) {
++		t.Fatal("an old index still names the user it was given to")
++	}
++	idx, prev = s.Replace(nil)
++	if len(idx) != 0 || len(prev) != 3 {
++		t.Fatal("empty list")
++	}
++	users := Users([]u{{"x", "p"}}, func(v u) string { return v.Name })
++	if users[0].Name != "x" || !strings.Contains(users[0].Key, "p") {
++		t.Fatalf("%+v", users)
++	}
++}
++
++func TestAPIAuth(t *testing.T) {
++	s := &Service{reg: NewRegistry(), secret: sha256Sum("0123456789abcdef-secret")}
++	h := s.handler()
++	call := func(method, path, auth, body string) int {
++		req := httptest.NewRequest(method, path, strings.NewReader(body))
++		if auth != "" {
++			req.Header.Set("Authorization", auth)
++		}
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, req)
++		return rec.Code
++	}
++	if call("GET", "/neo/traffic", "", "") != 401 || call("GET", "/neo/traffic", "Bearer wrong", "") != 401 ||
++		call("GET", "/neo/traffic", "0123456789abcdef-secret", "") != 401 {
++		t.Fatal("requests without the right secret are refused")
++	}
++	if call("PUT", "/neo/speeds", "", `{"u1": 5}`) != 401 || len(s.reg.speeds) != 0 {
++		t.Fatal("nothing changes without the secret")
++	}
++	const ok = "Bearer 0123456789abcdef-secret"
++	if call("GET", "/neo/traffic", ok, "") != 200 || call("GET", "/neo/online", ok, "") != 200 {
++		t.Fatal("right secret")
++	}
++	if call("PUT", "/neo/speeds", ok, `{"u1": 5}`) != 200 || s.reg.speeds["u1"] != 5 {
++		t.Fatal("PUT /neo/speeds")
++	}
++	if call("PUT", "/neo/blocks", ok, `{"u1": "x"}`) != 400 {
++		t.Fatal("bad body is refused")
++	}
++}
++
++func r(s *Service) *Registry { return s.reg }
++
++func sha256Sum(s string) [32]byte { return sha256.Sum256([]byte(s)) }
++
++func TestNewRequiresLoopbackAndSecret(t *testing.T) {
++	for _, c := range []struct{ api, secret string }{
++		{"0.0.0.0:9096", "0123456789abcdef"},
++		{"203.0.113.1:9096", "0123456789abcdef"},
++		{"127.0.0.1:9096", ""},
++		{"127.0.0.1:9096", "short"},
++		{"localhost", "0123456789abcdef"},
++	} {
++		t.Setenv(EnvAPI, c.api)
++		t.Setenv(EnvSecret, c.secret)
++		if s, err := New(context.Background(), nil); err == nil || s != nil {
++			t.Fatalf("%q / %q must be refused", c.api, c.secret)
++		}
++	}
++	t.Setenv(EnvAPI, "")
++	if s, err := New(context.Background(), nil); s != nil || err != nil {
++		t.Fatal("without NEO_API neo is off")
++	}
++}
++
++// handshakeConn records what the router reports to the inbound (AnyTLS sends SYNACK / an error on these).
++type handshakeConn struct {
++	net.Conn
++	ok   atomic.Int32
++	fail atomic.Value
++}
++
++func (c *handshakeConn) HandshakeSuccess() error          { c.ok.Add(1); return nil }
++func (c *handshakeConn) HandshakeFailure(err error) error { c.fail.Store(err); return nil }
++
++type handshakePacketConn struct {
++	N.PacketConn
++	ok   atomic.Int32
++	fail atomic.Value
++}
++
++func (c *handshakePacketConn) HandshakeSuccess() error          { c.ok.Add(1); return nil }
++func (c *handshakePacketConn) HandshakeFailure(err error) error { c.fail.Store(err); return nil }
++
++func TestHandshakeReachesInboundThroughLimit(t *testing.T) {
++	r := NewRegistry()
++	r.SetSpeeds(map[string]float64{"u3": 5})
++	for _, limited := range []string{"u3", "u4"} { // u3 goes through limitConn, u4 is not limited
++		c, s := net.Pipe()
++		in := &handshakeConn{Conn: s}
++		routed := Tracker{r}.RoutedConnection(context.Background(), in, meta(limited, "in-1", "7.7.7.7"), nil, nil)
++		remote, other := net.Pipe()
++		if err := N.ReportConnHandshakeSuccess(routed, remote); err != nil || in.ok.Load() != 1 {
++			t.Fatalf("%s: handshake success did not reach the inbound conn (%v, %d)", limited, err, in.ok.Load())
++		}
++		if err := N.ReportHandshakeSuccess(routed); err != nil || in.ok.Load() != 2 {
++			t.Fatalf("%s: deprecated ReportHandshakeSuccess did not reach the inbound conn", limited)
++		}
++		want := io.ErrUnexpectedEOF
++		_ = N.ReportHandshakeFailure(routed, want)
++		if got, _ := in.fail.Load().(error); got != want {
++			t.Fatalf("%s: handshake failure did not reach the inbound conn (%v)", limited, got)
++		}
++		for _, x := range []net.Conn{c, s, remote, other, routed} {
++			_ = x.Close()
++		}
++	}
++	pc := &handshakePacketConn{PacketConn: bufio.NewPacketConn(&net.UDPConn{})}
++	routedPC := Tracker{r}.RoutedPacketConnection(context.Background(), pc, meta("u3", "in-1", "7.7.7.7"), nil, nil)
++	if err := N.ReportPacketConnHandshakeSuccess(routedPC, nil); err != nil || pc.ok.Load() != 1 {
++		t.Fatalf("UDP: handshake success did not reach the inbound conn (%v, %d)", err, pc.ok.Load())
++	}
++	_ = N.ReportHandshakeFailure(routedPC, io.ErrClosedPipe)
++	if got, _ := pc.fail.Load().(error); got != io.ErrClosedPipe {
++		t.Fatalf("UDP: handshake failure did not reach the inbound conn (%v)", got)
++	}
++}
+diff --git a/experimental/neo/slots.go b/experimental/neo/slots.go
+new file mode 100644
+index 0000000..023f0d3
+--- /dev/null
++++ b/experimental/neo/slots.go
+@@ -0,0 +1,82 @@
++package neo
++
++import (
++	"fmt"
++	"sync"
++)
++
++// Slots is the user list of one inbound whose index (the key the protocol service hands back after it
++// authenticated a client) always names the same user, also while the list is replaced at runtime: the list only
++// grows, an unchanged user keeps its index and a new or changed user gets a new one. Without this a connection
++// authenticated just before a replacement could be attributed to the user now at its old index.
++type Slots[T comparable] struct {
++	mu     sync.RWMutex
++	list   []T
++	active []int
++}
++
++// NewSlots starts with the users of the config file (index = position, as the inbound numbers them).
++func NewSlots[T comparable](users []T) *Slots[T] {
++	s := &Slots[T]{list: append([]T(nil), users...), active: make([]int, len(users))}
++	for i := range users {
++		s.active[i] = i
++	}
++	return s
++}
++
++// Get returns the user at an index handed out by NewSlots or Replace.
++func (s *Slots[T]) Get(i int) T {
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	return s.list[i]
++}
++
++// Replace makes users the active list: it returns the index of each user (to pass to the service's UpdateUsers)
++// and the users that were active before.
++func (s *Slots[T]) Replace(users []T) (index []int, prev []T) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	for _, i := range s.active {
++		prev = append(prev, s.list[i])
++	}
++	pos := make(map[T]int, len(s.list))
++	for i, u := range s.list {
++		if _, ok := pos[u]; !ok {
++			pos[u] = i
++		}
++	}
++	index = make([]int, len(users))
++	for k, u := range users {
++		i, ok := pos[u]
++		if !ok {
++			i = len(s.list)
++			s.list = append(s.list, u)
++			pos[u] = i
++		}
++		index[k] = i
++	}
++	s.active = index
++	return index, prev
++}
++
++// User is what the API needs to know of a user of any protocol: its name and a fingerprint of its credentials
++// (a changed fingerprint = link reset, so the user's open connections are closed).
++type User struct {
++	Name string
++	Key  string
++}
++
++// Users turns a protocol's user list into Users.
++func Users[T any](list []T, name func(T) string) []User {
++	out := make([]User, len(list))
++	for i, u := range list {
++		out[i] = User{Name: name(u), Key: fmt.Sprintf("%+v", u)}
++	}
++	return out
++}
++
++// UserUpdater is implemented by the inbounds whose users can be replaced without a restart (protocol/*/neo.go).
++// raw is the "users" array of the inbound in the config file format. It returns the users before and after.
++type UserUpdater interface {
++	NeoUpdateUsers(raw []byte) (prev []User, next []User, err error)
++}
+diff --git a/protocol/anytls/inbound.go b/protocol/anytls/inbound.go
+index 54c53d1..0b5cf89 100644
+--- a/protocol/anytls/inbound.go
++++ b/protocol/anytls/inbound.go
+@@ -11,6 +11,7 @@ import (
+ 	"github.com/sagernet/sing-box/common/tls"
+ 	"github.com/sagernet/sing-box/common/uot"
+ 	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/experimental/neo"
+ 	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-box/option"
+ 	"github.com/sagernet/sing/common"
+@@ -35,6 +36,7 @@ type Inbound struct {
+ 	logger    logger.ContextLogger
+ 	listener  *listener.Listener
+ 	service   *anytls.Service
++	neoSlots  *neo.Slots[option.AnyTLSUser] // sing-box-neo: users replaceable at runtime
+ }
+ 
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.AnyTLSInboundOptions) (adapter.Inbound, error) {
+@@ -69,6 +71,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 		return nil, err
+ 	}
+ 	inbound.service = service
++	inbound.neoSlots = neo.NewSlots(options.Users)
+ 	inbound.listener = listener.New(listener.Options{
+ 		Context:           ctx,
+ 		Logger:            logger,
+diff --git a/protocol/anytls/neo.go b/protocol/anytls/neo.go
+new file mode 100644
+index 0000000..d992ad9
+--- /dev/null
++++ b/protocol/anytls/neo.go
+@@ -0,0 +1,31 @@
++package anytls
++
++// sing-box-neo (NeoPanel patch): replace the users of a running inbound through the neo API (experimental/neo).
++
++import (
++	"encoding/json"
++
++	"github.com/anytls/sing-anytls"
++	"github.com/sagernet/sing-box/experimental/neo"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common"
++)
++
++var _ neo.UserUpdater = (*Inbound)(nil)
++
++func neoUsersAnyTLSUser(l []option.AnyTLSUser) []neo.User {
++	return neo.Users(l, func(u option.AnyTLSUser) string { return u.Name })
++}
++
++// NeoUpdateUsers replaces the users without a restart; open connections of the other users are not touched.
++func (h *Inbound) NeoUpdateUsers(raw []byte) ([]neo.User, []neo.User, error) {
++	var users []option.AnyTLSUser
++	if err := json.Unmarshal(raw, &users); err != nil {
++		return nil, nil, err
++	}
++	_, prev := h.neoSlots.Replace(users)
++	h.service.UpdateUsers(common.Map(users, func(it option.AnyTLSUser) anytls.User {
++		return anytls.User(it)
++	}))
++	return neoUsersAnyTLSUser(prev), neoUsersAnyTLSUser(users), nil
++}
+diff --git a/protocol/hysteria2/inbound.go b/protocol/hysteria2/inbound.go
+index 8fd7332..a442365 100644
+--- a/protocol/hysteria2/inbound.go
++++ b/protocol/hysteria2/inbound.go
+@@ -16,6 +16,7 @@ import (
+ 	"github.com/sagernet/sing-box/common/listener"
+ 	"github.com/sagernet/sing-box/common/tls"
+ 	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/experimental/neo"
+ 	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-box/option"
+ 	qtls "github.com/sagernet/sing-quic"
+@@ -43,6 +44,7 @@ type Inbound struct {
+ 	tlsConfig    tls.ServerConfig
+ 	service      *hysteria2.Service[int]
+ 	userNameList []string
++	neoSlots     *neo.Slots[option.Hysteria2User] // sing-box-neo: users replaceable at runtime
+ }
+ 
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.Hysteria2InboundOptions) (adapter.Inbound, error) {
+@@ -221,6 +223,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 	hysteriaService.UpdateUsers(userList, userPasswordList)
+ 	inbound.service = hysteriaService
+ 	inbound.userNameList = userNameList
++	inbound.neoSlots = neo.NewSlots(options.Users)
+ 	return inbound, nil
+ }
+ 
+@@ -237,7 +240,7 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
+ 	metadata.Destination = destination
+ 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
+ 	userID, _ := auth.UserFromContext[int](ctx)
+-	if userName := h.userNameList[userID]; userName != "" {
++	if userName := h.neoSlots.Get(userID).Name; userName != "" {
+ 		metadata.User = userName
+ 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
+ 	} else {
+@@ -259,7 +262,7 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
+ 	metadata.Destination = destination
+ 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
+ 	userID, _ := auth.UserFromContext[int](ctx)
+-	if userName := h.userNameList[userID]; userName != "" {
++	if userName := h.neoSlots.Get(userID).Name; userName != "" {
+ 		metadata.User = userName
+ 		h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
+ 	} else {
+diff --git a/protocol/hysteria2/neo.go b/protocol/hysteria2/neo.go
+new file mode 100644
+index 0000000..a99f894
+--- /dev/null
++++ b/protocol/hysteria2/neo.go
+@@ -0,0 +1,30 @@
++package hysteria2
++
++// sing-box-neo (NeoPanel patch): replace the users of a running inbound through the neo API (experimental/neo).
++
++import (
++	"encoding/json"
++
++	"github.com/sagernet/sing-box/experimental/neo"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common"
++)
++
++var _ neo.UserUpdater = (*Inbound)(nil)
++
++func neoUsersHysteria2User(l []option.Hysteria2User) []neo.User {
++	return neo.Users(l, func(u option.Hysteria2User) string { return u.Name })
++}
++
++// NeoUpdateUsers replaces the users without a restart; open connections of the other users are not touched.
++func (h *Inbound) NeoUpdateUsers(raw []byte) ([]neo.User, []neo.User, error) {
++	var users []option.Hysteria2User
++	if err := json.Unmarshal(raw, &users); err != nil {
++		return nil, nil, err
++	}
++	index, prev := h.neoSlots.Replace(users)
++	h.service.UpdateUsers(index, common.Map(users, func(it option.Hysteria2User) string {
++		return it.Password
++	}))
++	return neoUsersHysteria2User(prev), neoUsersHysteria2User(users), nil
++}
+diff --git a/protocol/shadowsocks/inbound_multi.go b/protocol/shadowsocks/inbound_multi.go
+index ab3b0e7..27c76d0 100644
+--- a/protocol/shadowsocks/inbound_multi.go
++++ b/protocol/shadowsocks/inbound_multi.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/sagernet/sing-box/common/mux"
+ 	"github.com/sagernet/sing-box/common/uot"
+ 	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/experimental/neo"
+ 	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-box/option"
+ 	"github.com/sagernet/sing-shadowsocks"
+@@ -41,6 +42,7 @@ type MultiInbound struct {
+ 	listener *listener.Listener
+ 	service  shadowsocks.MultiService[multiUser]
+ 	tracker  adapter.SSMTracker
++	neoSlots *neo.Slots[option.ShadowsocksUser] // sing-box-neo: users replaceable at runtime
+ }
+ 
+ type multiUser struct {
+@@ -98,6 +100,7 @@ func newMultiInbound(ctx context.Context, router adapter.Router, logger log.Cont
+ 		}
+ 	}
+ 	inbound.service = service
++	inbound.neoSlots = neo.NewSlots(options.Users)
+ 	inbound.listener = listener.New(listener.Options{
+ 		Context:                  ctx,
+ 		Logger:                   logger,
+diff --git a/protocol/shadowsocks/neo.go b/protocol/shadowsocks/neo.go
+new file mode 100644
+index 0000000..27f6cb0
+--- /dev/null
++++ b/protocol/shadowsocks/neo.go
+@@ -0,0 +1,36 @@
++package shadowsocks
++
++// sing-box-neo (NeoPanel patch): replace the users of a running inbound through the neo API (experimental/neo).
++
++import (
++	"encoding/json"
++
++	"github.com/sagernet/sing-box/experimental/neo"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common"
++)
++
++var _ neo.UserUpdater = (*MultiInbound)(nil)
++
++func neoUsersShadowsocksUser(l []option.ShadowsocksUser) []neo.User {
++	return neo.Users(l, func(u option.ShadowsocksUser) string { return u.Name })
++}
++
++// NeoUpdateUsers replaces the users without a restart; open connections of the other users are not touched.
++func (h *MultiInbound) NeoUpdateUsers(raw []byte) ([]neo.User, []neo.User, error) {
++	var users []option.ShadowsocksUser
++	if err := json.Unmarshal(raw, &users); err != nil {
++		return nil, nil, err
++	}
++	index, prev := h.neoSlots.Replace(users)
++	err := h.service.UpdateUsersWithPasswords(common.MapIndexed(users, func(i int, it option.ShadowsocksUser) multiUser {
++		return multiUser{index: index[i], name: it.Name}
++	}), common.Map(users, func(it option.ShadowsocksUser) string {
++		return it.Password
++	}))
++	if err != nil {
++		h.neoSlots.Replace(prev)
++		return nil, nil, err
++	}
++	return neoUsersShadowsocksUser(prev), neoUsersShadowsocksUser(users), nil
++}
+diff --git a/protocol/trojan/inbound.go b/protocol/trojan/inbound.go
+index b33c93d..d4c7289 100644
+--- a/protocol/trojan/inbound.go
++++ b/protocol/trojan/inbound.go
+@@ -11,6 +11,7 @@ import (
+ 	"github.com/sagernet/sing-box/common/mux"
+ 	"github.com/sagernet/sing-box/common/tls"
+ 	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/experimental/neo"
+ 	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-box/option"
+ 	"github.com/sagernet/sing-box/transport/trojan"
+@@ -36,6 +37,7 @@ type Inbound struct {
+ 	listener                 *listener.Listener
+ 	service                  *trojan.Service[int]
+ 	users                    []option.TrojanUser
++	neoSlots                 *neo.Slots[option.TrojanUser] // sing-box-neo: users replaceable at runtime
+ 	tlsConfig                tls.ServerConfig
+ 	fallbackAddr             M.Socksaddr
+ 	fallbackAddrTLSNextProto map[string]M.Socksaddr
+@@ -110,6 +112,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 		return nil, err
+ 	}
+ 	inbound.service = service
++	inbound.neoSlots = neo.NewSlots(inbound.users)
+ 	inbound.listener = listener.New(listener.Options{
+ 		Context:           ctx,
+ 		Logger:            logger,
+@@ -193,7 +196,7 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
+ 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
+ 		return
+ 	}
+-	user := h.users[userIndex].Name
++	user := h.neoSlots.Get(userIndex).Name
+ 	if user == "" {
+ 		user = F.ToString(userIndex)
+ 	} else {
+@@ -211,7 +214,7 @@ func (h *Inbound) newPacketConnection(ctx context.Context, conn N.PacketConn, me
+ 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
+ 		return
+ 	}
+-	user := h.users[userIndex].Name
++	user := h.neoSlots.Get(userIndex).Name
+ 	if user == "" {
+ 		user = F.ToString(userIndex)
+ 	} else {
+diff --git a/protocol/trojan/neo.go b/protocol/trojan/neo.go
+new file mode 100644
+index 0000000..0b9fd2e
+--- /dev/null
++++ b/protocol/trojan/neo.go
+@@ -0,0 +1,34 @@
++package trojan
++
++// sing-box-neo (NeoPanel patch): replace the users of a running inbound through the neo API (experimental/neo).
++
++import (
++	"encoding/json"
++
++	"github.com/sagernet/sing-box/experimental/neo"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common"
++)
++
++var _ neo.UserUpdater = (*Inbound)(nil)
++
++func neoUsersTrojanUser(l []option.TrojanUser) []neo.User {
++	return neo.Users(l, func(u option.TrojanUser) string { return u.Name })
++}
++
++// NeoUpdateUsers replaces the users without a restart; open connections of the other users are not touched.
++func (h *Inbound) NeoUpdateUsers(raw []byte) ([]neo.User, []neo.User, error) {
++	var users []option.TrojanUser
++	if err := json.Unmarshal(raw, &users); err != nil {
++		return nil, nil, err
++	}
++	index, prev := h.neoSlots.Replace(users)
++	err := h.service.UpdateUsers(index, common.Map(users, func(it option.TrojanUser) string {
++		return it.Password
++	}))
++	if err != nil {
++		h.neoSlots.Replace(prev)
++		return nil, nil, err
++	}
++	return neoUsersTrojanUser(prev), neoUsersTrojanUser(users), nil
++}
+diff --git a/protocol/tuic/inbound.go b/protocol/tuic/inbound.go
+index eec5bcb..1a54439 100644
+--- a/protocol/tuic/inbound.go
++++ b/protocol/tuic/inbound.go
+@@ -11,6 +11,7 @@ import (
+ 	"github.com/sagernet/sing-box/common/tls"
+ 	"github.com/sagernet/sing-box/common/uot"
+ 	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/experimental/neo"
+ 	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-box/option"
+ 	qtls "github.com/sagernet/sing-quic"
+@@ -36,6 +37,7 @@ type Inbound struct {
+ 	tlsConfig    tls.ServerConfig
+ 	server       *tuic.Service[int]
+ 	userNameList []string
++	neoSlots     *neo.Slots[option.TUICUser] // sing-box-neo: users replaceable at runtime
+ }
+ 
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TUICInboundOptions) (adapter.Inbound, error) {
+@@ -106,6 +108,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 	service.UpdateUsers(userList, userUUIDList, userPasswordList)
+ 	inbound.server = service
+ 	inbound.userNameList = userNameList
++	inbound.neoSlots = neo.NewSlots(options.Users)
+ 	return inbound, nil
+ }
+ 
+@@ -122,7 +125,7 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
+ 	metadata.Destination = destination
+ 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
+ 	userID, _ := auth.UserFromContext[int](ctx)
+-	if userName := h.userNameList[userID]; userName != "" {
++	if userName := h.neoSlots.Get(userID).Name; userName != "" {
+ 		metadata.User = userName
+ 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
+ 	} else {
+@@ -144,7 +147,7 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
+ 	metadata.Destination = destination
+ 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
+ 	userID, _ := auth.UserFromContext[int](ctx)
+-	if userName := h.userNameList[userID]; userName != "" {
++	if userName := h.neoSlots.Get(userID).Name; userName != "" {
+ 		metadata.User = userName
+ 		h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
+ 	} else {
+diff --git a/protocol/tuic/neo.go b/protocol/tuic/neo.go
+new file mode 100644
+index 0000000..a9ba341
+--- /dev/null
++++ b/protocol/tuic/neo.go
+@@ -0,0 +1,40 @@
++package tuic
++
++// sing-box-neo (NeoPanel patch): replace the users of a running inbound through the neo API (experimental/neo).
++
++import (
++	"encoding/json"
++
++	"github.com/gofrs/uuid/v5"
++	"github.com/sagernet/sing-box/experimental/neo"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common"
++	E "github.com/sagernet/sing/common/exceptions"
++)
++
++var _ neo.UserUpdater = (*Inbound)(nil)
++
++func neoUsersTUICUser(l []option.TUICUser) []neo.User {
++	return neo.Users(l, func(u option.TUICUser) string { return u.Name })
++}
++
++// NeoUpdateUsers replaces the users without a restart; open connections of the other users are not touched.
++func (h *Inbound) NeoUpdateUsers(raw []byte) ([]neo.User, []neo.User, error) {
++	var users []option.TUICUser
++	if err := json.Unmarshal(raw, &users); err != nil {
++		return nil, nil, err
++	}
++	uuids := make([][16]byte, len(users))
++	for i, user := range users {
++		id, err := uuid.FromString(user.UUID)
++		if err != nil {
++			return nil, nil, E.Cause(err, "invalid uuid for user ", i)
++		}
++		uuids[i] = id
++	}
++	index, prev := h.neoSlots.Replace(users)
++	h.server.UpdateUsers(index, uuids, common.Map(users, func(it option.TUICUser) string {
++		return it.Password
++	}))
++	return neoUsersTUICUser(prev), neoUsersTUICUser(users), nil
++}
+diff --git a/protocol/vless/inbound.go b/protocol/vless/inbound.go
+index 99c069c..2bd45fb 100644
+--- a/protocol/vless/inbound.go
++++ b/protocol/vless/inbound.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/sagernet/sing-box/common/tls"
+ 	"github.com/sagernet/sing-box/common/uot"
+ 	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/experimental/neo"
+ 	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-box/option"
+ 	"github.com/sagernet/sing-box/transport/v2ray"
+@@ -40,6 +41,7 @@ type Inbound struct {
+ 	logger     logger.ContextLogger
+ 	listener   *listener.Listener
+ 	users      []option.VLESSUser
++	neoSlots   *neo.Slots[option.VLESSUser] // sing-box-neo: users replaceable at runtime
+ 	service    *vless.Service[int]
+ 	tlsConfig  tls.ServerConfig
+ 	transport  adapter.V2RayServerTransport
+@@ -68,6 +70,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 		return it.Flow
+ 	}))
+ 	inbound.service = service
++	inbound.neoSlots = neo.NewSlots(inbound.users)
+ 	if options.TLS != nil {
+ 		inbound.tlsConfig, err = tls.NewServerWithOptions(tls.ServerOptions{
+ 			Context: ctx,
+@@ -175,7 +178,7 @@ func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata a
+ 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
+ 		return
+ 	}
+-	user := h.users[userIndex].Name
++	user := h.neoSlots.Get(userIndex).Name
+ 	if user == "" {
+ 		user = F.ToString(userIndex)
+ 	} else {
+@@ -193,7 +196,7 @@ func (h *Inbound) newPacketConnectionEx(ctx context.Context, conn N.PacketConn,
+ 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
+ 		return
+ 	}
+-	user := h.users[userIndex].Name
++	user := h.neoSlots.Get(userIndex).Name
+ 	if user == "" {
+ 		user = F.ToString(userIndex)
+ 	} else {
+diff --git a/protocol/vless/neo.go b/protocol/vless/neo.go
+new file mode 100644
+index 0000000..1681a75
+--- /dev/null
++++ b/protocol/vless/neo.go
+@@ -0,0 +1,32 @@
++package vless
++
++// sing-box-neo (NeoPanel patch): replace the users of a running inbound through the neo API (experimental/neo).
++
++import (
++	"encoding/json"
++
++	"github.com/sagernet/sing-box/experimental/neo"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common"
++)
++
++var _ neo.UserUpdater = (*Inbound)(nil)
++
++func neoUsersVLESSUser(l []option.VLESSUser) []neo.User {
++	return neo.Users(l, func(u option.VLESSUser) string { return u.Name })
++}
++
++// NeoUpdateUsers replaces the users without a restart; open connections of the other users are not touched.
++func (h *Inbound) NeoUpdateUsers(raw []byte) ([]neo.User, []neo.User, error) {
++	var users []option.VLESSUser
++	if err := json.Unmarshal(raw, &users); err != nil {
++		return nil, nil, err
++	}
++	index, prev := h.neoSlots.Replace(users)
++	h.service.UpdateUsers(index, common.Map(users, func(it option.VLESSUser) string {
++		return it.UUID
++	}), common.Map(users, func(it option.VLESSUser) string {
++		return it.Flow
++	}))
++	return neoUsersVLESSUser(prev), neoUsersVLESSUser(users), nil
++}
+diff --git a/protocol/vless/neo_test.go b/protocol/vless/neo_test.go
+new file mode 100644
+index 0000000..ff22039
+--- /dev/null
++++ b/protocol/vless/neo_test.go
+@@ -0,0 +1,122 @@
++package vless
++
++import (
++	"context"
++	"net"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/inbound"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/experimental/neo"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-vmess"
++	"github.com/sagernet/sing-vmess/vless"
++	"github.com/sagernet/sing/common"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++
++	"github.com/gofrs/uuid/v5"
++)
++
++// routed remembers which user each connection was routed as.
++type routed struct {
++	mu    sync.Mutex
++	users []string
++}
++
++func (r *routed) RouteConnection(context.Context, net.Conn, adapter.InboundContext) error { return nil }
++func (r *routed) RoutePacketConnection(context.Context, N.PacketConn, adapter.InboundContext) error {
++	return nil
++}
++
++func (r *routed) RouteConnectionEx(_ context.Context, conn net.Conn, m adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	r.mu.Lock()
++	r.users = append(r.users, m.User)
++	r.mu.Unlock()
++	_ = conn.Close()
++	onClose(nil)
++}
++
++func (r *routed) RoutePacketConnectionEx(context.Context, N.PacketConn, adapter.InboundContext, N.CloseHandlerFunc) {
++}
++
++func (r *routed) last() string {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	if len(r.users) == 0 {
++		return ""
++	}
++	return r.users[len(r.users)-1]
++}
++
++// dial sends a VLESS request with the given UUID through the inbound's service; true = authenticated.
++func dial(t *testing.T, h *Inbound, id string) bool {
++	t.Helper()
++	c, s := net.Pipe()
++	defer c.Close()
++	done := make(chan error, 1)
++	go func() {
++		done <- h.service.NewConnection(context.Background(), s, M.ParseSocksaddr("10.0.0.1:1234"), func(error) {})
++	}()
++	go func() {
++		_ = vless.WriteRequest(c, vless.Request{UUID: uuid.Must(uuid.FromString(id)), Command: vmess.CommandTCP, Destination: M.ParseSocksaddr("1.1.1.1:443")}, nil)
++	}()
++	select {
++	case err := <-done:
++		return err == nil
++	case <-time.After(3 * time.Second):
++		t.Fatal("handshake timed out")
++		return false
++	}
++}
++
++const (
++	idA = "11111111-1111-1111-1111-111111111111"
++	idB = "22222222-2222-2222-2222-222222222222"
++	idC = "33333333-3333-3333-3333-333333333333"
++)
++
++func TestNeoUpdateUsers(t *testing.T) {
++	r := &routed{}
++	users := []option.VLESSUser{{Name: "u1", UUID: idA}, {Name: "u2", UUID: idB}}
++	h := &Inbound{Adapter: inbound.NewAdapter(C.TypeVLESS, "in-1"), router: r, logger: log.NewNOPFactory().Logger(), users: users}
++	h.service = vless.NewService[int](h.logger, adapter.NewUpstreamContextHandler(h.newConnectionEx, h.newPacketConnectionEx))
++	h.service.UpdateUsers(common.MapIndexed(users, func(i int, _ option.VLESSUser) int { return i }),
++		common.Map(users, func(u option.VLESSUser) string { return u.UUID }), common.Map(users, func(u option.VLESSUser) string { return u.Flow }))
++	h.neoSlots = neo.NewSlots(users)
++
++	if !dial(t, h, idA) || r.last() != "u1" {
++		t.Fatalf("u1 before the change, routed as %q", r.last())
++	}
++	// u1 removed, u3 added, u2 unchanged
++	prev, next, err := h.NeoUpdateUsers([]byte(`[{"name":"u2","uuid":"` + idB + `"},{"name":"u3","uuid":"` + idC + `"}]`))
++	if err != nil || len(prev) != 2 || len(next) != 2 {
++		t.Fatalf("update: %v %v %v", prev, next, err)
++	}
++	if dial(t, h, idA) {
++		t.Fatal("a removed user must not authenticate any more")
++	}
++	if !dial(t, h, idC) || r.last() != "u3" {
++		t.Fatalf("new user u3 authenticates, routed as %q", r.last())
++	}
++	if !dial(t, h, idB) || r.last() != "u2" {
++		t.Fatalf("unchanged user u2 keeps working under its own name, routed as %q", r.last())
++	}
++	// u2 gets a new UUID (link reset): the old one stops working
++	if _, _, err := h.NeoUpdateUsers([]byte(`[{"name":"u2","uuid":"` + idA + `"},{"name":"u3","uuid":"` + idC + `"}]`)); err != nil {
++		t.Fatal(err)
++	}
++	if dial(t, h, idB) || !dial(t, h, idA) || r.last() != "u2" {
++		t.Fatalf("u2 with the new UUID, routed as %q", r.last())
++	}
++	if _, _, err := h.NeoUpdateUsers([]byte(`{"not": "a list"}`)); err == nil {
++		t.Fatal("a broken body is refused and changes nothing")
++	}
++	if !dial(t, h, idC) {
++		t.Fatal("users stay after a refused update")
++	}
++}
+diff --git a/protocol/vmess/inbound.go b/protocol/vmess/inbound.go
+index 0b4f51c..397551f 100644
+--- a/protocol/vmess/inbound.go
++++ b/protocol/vmess/inbound.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/sagernet/sing-box/common/tls"
+ 	"github.com/sagernet/sing-box/common/uot"
+ 	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/experimental/neo"
+ 	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-box/option"
+ 	"github.com/sagernet/sing-box/transport/v2ray"
+@@ -42,6 +43,7 @@ type Inbound struct {
+ 	listener  *listener.Listener
+ 	service   *vmess.Service[int]
+ 	users     []option.VMessUser
++	neoSlots  *neo.Slots[option.VMessUser] // sing-box-neo: users replaceable at runtime
+ 	tlsConfig tls.ServerConfig
+ 	transport adapter.V2RayServerTransport
+ }
+@@ -68,6 +70,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 	}
+ 	service := vmess.NewService[int](adapter.NewUpstreamContextHandler(inbound.newConnectionEx, inbound.newPacketConnectionEx), serviceOptions...)
+ 	inbound.service = service
++	inbound.neoSlots = neo.NewSlots(inbound.users)
+ 	err = service.UpdateUsers(common.MapIndexed(options.Users, func(index int, it option.VMessUser) int {
+ 		return index
+ 	}), common.Map(options.Users, func(it option.VMessUser) string {
+@@ -178,7 +181,7 @@ func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata a
+ 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
+ 		return
+ 	}
+-	user := h.users[userIndex].Name
++	user := h.neoSlots.Get(userIndex).Name
+ 	if user == "" {
+ 		user = F.ToString(userIndex)
+ 	} else {
+@@ -196,7 +199,7 @@ func (h *Inbound) newPacketConnectionEx(ctx context.Context, conn N.PacketConn,
+ 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
+ 		return
+ 	}
+-	user := h.users[userIndex].Name
++	user := h.neoSlots.Get(userIndex).Name
+ 	if user == "" {
+ 		user = F.ToString(userIndex)
+ 	} else {
+diff --git a/protocol/vmess/neo.go b/protocol/vmess/neo.go
+new file mode 100644
+index 0000000..eba4d86
+--- /dev/null
++++ b/protocol/vmess/neo.go
+@@ -0,0 +1,36 @@
++package vmess
++
++// sing-box-neo (NeoPanel patch): replace the users of a running inbound through the neo API (experimental/neo).
++
++import (
++	"encoding/json"
++
++	"github.com/sagernet/sing-box/experimental/neo"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common"
++)
++
++var _ neo.UserUpdater = (*Inbound)(nil)
++
++func neoUsersVMessUser(l []option.VMessUser) []neo.User {
++	return neo.Users(l, func(u option.VMessUser) string { return u.Name })
++}
++
++// NeoUpdateUsers replaces the users without a restart; open connections of the other users are not touched.
++func (h *Inbound) NeoUpdateUsers(raw []byte) ([]neo.User, []neo.User, error) {
++	var users []option.VMessUser
++	if err := json.Unmarshal(raw, &users); err != nil {
++		return nil, nil, err
++	}
++	index, prev := h.neoSlots.Replace(users)
++	err := h.service.UpdateUsers(index, common.Map(users, func(it option.VMessUser) string {
++		return it.UUID
++	}), common.Map(users, func(it option.VMessUser) int {
++		return it.AlterId
++	}))
++	if err != nil {
++		h.neoSlots.Replace(prev)
++		return nil, nil, err
++	}
++	return neoUsersVMessUser(prev), neoUsersVMessUser(users), nil
++}
+diff --git a/route/route.go b/route/route.go
+index 282543f..7bde0ef 100644
+--- a/route/route.go
++++ b/route/route.go
+@@ -14,6 +14,7 @@ import (
+ 	"github.com/sagernet/sing-box/common/interrupt"
+ 	"github.com/sagernet/sing-box/common/sniff"
+ 	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/experimental/neo"
+ 	"github.com/sagernet/sing-box/log"
+ 	R "github.com/sagernet/sing-box/route/rule"
+ 	"github.com/sagernet/sing-mux"
+@@ -86,6 +87,9 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
+ 		return nil
+ 	}
+ 	metadata.Network = N.NetworkTCP
++	if err := neo.Admit(&metadata); err != nil { // sing-box-neo: removed user / blocked device
++		return &R.RejectedError{Cause: err}
++	}
+ 	switch metadata.Destination.Fqdn {
+ 	case mux.Destination.Fqdn:
+ 		return E.New("global multiplex is deprecated since sing-box v1.7.0, enable multiplex in Inbound fields instead.")
+@@ -256,6 +260,9 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
+ 	}
+ 	// TODO: move to UoT
+ 	metadata.Network = N.NetworkUDP
++	if err := neo.Admit(&metadata); err != nil { // sing-box-neo: removed user / blocked device
++		return &R.RejectedError{Cause: err}
++	}
+ 
+ 	// Currently we don't have deadline usages for UDP connections
+ 	/*if deadline.NeedAdditionalReadDeadline(conn) {
