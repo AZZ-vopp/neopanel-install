@@ -60,6 +60,17 @@ Mỗi chức năng cũng có lệnh riêng:
 | `neopanel status` / `neopanel restart` / `neopanel log` | Xem trạng thái, khởi động lại, xem log |
 | `neopanel uninstall` | Gỡ panel. Database trong aaPanel **giữ nguyên** |
 
+**Cập nhật ngay trên web** (từ 2.10.1): Admin → **Cài đặt** → **Chung** → thẻ **Cập nhật panel** → bấm **Cập nhật lên vX.Y.Z**.
+Panel không có quyền root nên chỉ ghi một yêu cầu. Service root `neopanel-update.path` (bộ cài tạo sẵn) thấy yêu cầu thì
+chạy `neopanel update`, cũng kiểm SHA-256 và tự quay về bản cũ nếu bản mới lỗi. Nhật ký lần cập nhật gần nhất hiện ngay
+trong thẻ đó (file `/opt/neopanel-app/update/log.txt`).
+
+Đang dùng 2.10.0 (chưa có nút): chạy một lần lệnh dưới đây trên máy chủ. Từ đó cập nhật được trên web.
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/AZZ-vopp/neopanel-install/main/install.sh) update
+```
+
 ## Thư mục và file
 
 | Đường dẫn | Nội dung |
