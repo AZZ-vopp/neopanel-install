@@ -20,13 +20,15 @@
 # --no-aapanel: VPS không có aaPanel — chỉ cài service, tự đặt reverse proxy HTTPS (Nginx/Caddy) tới 127.0.0.1:PORT.
 set -euo pipefail
 
-# NeoPanel 2.10.0 — github.com/AZZ-vopp/neopanel-install
+# NeoPanel 2.10.1 — github.com/AZZ-vopp/neopanel-install
 : "${NEOPANEL_REPO:=AZZ-vopp/neopanel-install}"
 : "${NEOPANEL_RELEASE_BASE:=https://github.com/$NEOPANEL_REPO/releases/latest/download}"
 : "${NEOPANEL_INSTALLER:=https://raw.githubusercontent.com/$NEOPANEL_REPO/main/install.sh}"
 
 APP=/opt/neopanel-app   # not /opt/neopanel: that is the Docker install's folder (docker-compose.yml + its .env)
 UNIT=/etc/systemd/system/neopanel.service
+UPD_PATH=/etc/systemd/system/neopanel-update.path       # admin → Cài đặt → "Cập nhật panel" (the panel drops a request file)
+UPD_UNIT=/etc/systemd/system/neopanel-update.service    # … this root oneshot runs `neopanel web-update`
 MENU=/usr/local/bin/neopanel
 BT=/www/server/panel
 BT_MYSQL=/www/server/mysql/bin/mysql
@@ -75,7 +77,7 @@ download_release() { # dest
   mkdir -p "$d"
   echo "Tải từ $NEOPANEL_RELEASE_BASE"
   fetch "$NEOPANEL_RELEASE_BASE/SHA256SUMS" "$d/SHA256SUMS" || die "không tải được SHA256SUMS (VPS có ra được GitHub không?)"
-  for f in "neopanel-linux-$a" neopanel-dist.tar.gz VERSION; do
+  for f in "neopanel-linux-$a" neopanel-dist.tar.gz VERSION install.sh; do
     fetch "$NEOPANEL_RELEASE_BASE/$f" "$d/$f" || die "không tải được $f"
     sha_ok "$d" "$f" || die "$f sai SHA-256 — tải lại sau, hoặc báo người phát hành"
   done
@@ -177,8 +179,8 @@ NGX
 write_env() {
   local url="mysql://$(urlenc "$DB_USER"):$(urlenc "$DB_PASS")@"
   if [[ "$DB_PROTO" == socket ]]; then url+="localhost/$DB_NAME?socket=$DB_SOCK"; else url+="127.0.0.1:3306/$DB_NAME"; fi
-  umask 077
-  cat >"$APP/.env" <<ENV
+  # umask only for this file (it used to leak into everything created after it, e.g. $APP itself at 0700)
+  ( umask 077; cat >"$APP/.env" ) <<ENV
 $MARK
 # Cấu hình NeoPanel. Sửa xong: systemctl restart neopanel
 DATABASE_URL=$url
@@ -193,6 +195,45 @@ TZ=Asia/Ho_Chi_Minh
 PANEL_DOMAIN=$DOMAIN
 ENV
   chmod 600 "$APP/.env"
+  ensure_env
+}
+
+# keys added after 2.10.0: appended to an existing .env on update (never rewrites what the admin set)
+ensure_env() {
+  local k v base="$NEOPANEL_RELEASE_BASE"
+  [[ "$base" == https://* ]] || base="https://github.com/$NEOPANEL_REPO/releases/latest/download"
+  for kv in "NEOPANEL_SELF_UPDATE=$APP/data/update/request" "NEOPANEL_UPDATE_STATUS=$APP/update" "PANEL_RELEASE_BASE=$base"; do
+    k="${kv%%=*}"
+    grep -q "^$k=" "$APP/.env" || echo "$kv" >>"$APP/.env"
+  done
+}
+
+# the root helper of the web "Cập nhật panel" button
+write_update_units() {
+  cat >"$UPD_PATH" <<UNIT
+$MARK
+[Unit]
+Description=NeoPanel: cập nhật khi admin bấm nút trên web
+
+[Path]
+PathExists=$APP/data/update/request
+Unit=neopanel-update.service
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  cat >"$UPD_UNIT" <<UNIT
+$MARK
+[Unit]
+Description=NeoPanel: cập nhật từ trang admin
+
+[Service]
+Type=oneshot
+ExecStart=$MENU web-update
+TimeoutStartSec=1200
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now neopanel-update.path >/dev/null 2>&1 || c_warn "không bật được neopanel-update.path (nút cập nhật trên web sẽ không chạy)"
 }
 
 write_unit() {
@@ -237,14 +278,18 @@ install_files() { # from a downloaded release dir
   local r="$1" a; a="$(arch)"
   id neopanel >/dev/null 2>&1 || useradd --system --home-dir "$APP/data" --shell /usr/sbin/nologin neopanel 2>/dev/null ||
     useradd -r -d "$APP/data" -s /sbin/nologin neopanel
-  mkdir -p "$APP/bin" "$APP/dist" "$APP/data/backups"
-  chmod 755 "$APP" "$APP/bin"   # the service user must reach bin/ and data/ (.env stays 0600, read by systemd as root)
+  mkdir -p "$APP/bin" "$APP/dist" "$APP/data/backups" "$APP/data/update" "$APP/update"
+  # the service user must reach bin/ and data/ (.env stays 0600, read by systemd as root); update/ is root's status
+  # folder for the web button (the panel only reads it), data/update/ is where the panel drops its request
+  chmod 755 "$APP" "$APP/bin" "$APP/update"
   [[ -x "$APP/bin/neopanel" ]] && cp -a "$APP/bin/neopanel" "$APP/bin/neopanel.old"
   install -m 755 "$r/neopanel-linux-$a" "$APP/bin/neopanel.new" && mv -f "$APP/bin/neopanel.new" "$APP/bin/neopanel"
   rm -rf "$APP/dist-image.new"; mv "$r/dist" "$APP/dist-image.new"
   rm -rf "$APP/dist-image.old"; [[ -d "$APP/dist-image" ]] && mv "$APP/dist-image" "$APP/dist-image.old"
   mv "$APP/dist-image.new" "$APP/dist-image"
   install -m 644 "$r/VERSION" "$APP/VERSION"
+  # the menu (`neopanel`) comes from the same release; replaced by rename, so a running copy is not disturbed
+  if [[ -f "$r/install.sh" ]]; then install -m 755 "$r/install.sh" "$MENU.new" && mv -f "$MENU.new" "$MENU"; else install_menu; fi
   chown -R neopanel:neopanel "$APP/data" "$APP/dist"
   chmod 750 "$APP/data"
 }
@@ -337,12 +382,12 @@ do_install() {
   install_files "$TMPD"
   write_env
   write_unit
+  write_update_units
   systemctl enable neopanel >/dev/null 2>&1
   systemctl restart neopanel
   wait_up "$PORT" || { journalctl -u neopanel --no-pager -n 30 -o cat; die "panel chưa chạy — xem log ở trên (neopanel → Xem log)"; }
   c_ok "Service neopanel đang chạy ở 127.0.0.1:$PORT"
   set_panel_url
-  install_menu
 
   if [[ "$NO_BT" == 0 ]]; then
     step "Reverse proxy (aaPanel)"
@@ -369,8 +414,10 @@ do_update() {
   download_release "$TMPD"
   old="$(cat "$APP/VERSION" 2>/dev/null || echo '?')"; new="$(cat "$TMPD/VERSION")"
   echo "Đang dùng $old — bản mới $new"
-  if [[ "$old" == "$new" && "${1:-}" != --force ]]; then c_ok "Đã là bản mới nhất"; return 0; fi
+  if [[ "${1:-}" != --force && "$old" != "?" ]] && ! ver_gt "$new" "$old"; then c_ok "Đã là bản mới nhất"; return 0; fi
   install_files "$TMPD"
+  # the new release's own script adds what that version needs (.env keys, units) before the restart
+  bash "$MENU" post-update || c_warn "post-update lỗi — tiếp tục"
   systemctl restart neopanel
   if wait_up "$PORT"; then
     c_ok "Đã lên $new"
@@ -381,8 +428,32 @@ do_update() {
     echo "$old" >"$APP/VERSION"
     systemctl restart neopanel
     wait_up "$PORT" && c_ok "Đã quay về $old" || die "panel vẫn chưa chạy — xem log: journalctl -u neopanel -n 50"
+    return 1
   fi
-  install_menu
+}
+
+ver_gt() { [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" == "$1" ]]; } # $1 newer than $2
+
+do_post_update() { load_env; ensure_env; write_update_units; }
+
+web_status() { # state from to started finished — status.json for the admin page (written by rename)
+  printf '{"state":"%s","from":"%s","to":"%s","started":%s,"finished":%s}\n' "$1" "$2" "$3" "$4" "$5" >"$APP/update/status.json.tmp"
+  mv -f "$APP/update/status.json.tmp" "$APP/update/status.json"
+}
+
+# run by neopanel-update.service (root) when the panel dropped data/update/request
+do_web_update() {
+  local req="$APP/data/update/request" from to started rc=0 st
+  [[ -e "$req" || -L "$req" ]] || return 0
+  rm -f "$req"
+  mkdir -p "$APP/update"; chmod 755 "$APP/update"
+  from="$(cat "$APP/VERSION" 2>/dev/null || echo '?')"; started="$(date +%s)"
+  web_status running "$from" "" "$started" 0
+  # a separate process: errexit stays on inside it (it would not in a subshell on the left of ||)
+  bash "$MENU" update >"$APP/update/log.txt" 2>&1 || rc=$?
+  to="$(cat "$APP/VERSION" 2>/dev/null || echo '?')"
+  if [[ $rc != 0 ]]; then st=failed; elif [[ "$from" == "$to" ]]; then st=latest; else st=ok; fi
+  web_status "$st" "$from" "$to" "$started" "$(date +%s)"
 }
 
 do_admin_pw() {
@@ -403,8 +474,8 @@ do_uninstall() {
   c_warn "Database trong aaPanel GIỮ NGUYÊN — tự xoá ở aaPanel → Databases nếu không cần."
   local ok; ask ok "Gõ GO để gỡ" ""
   [[ "$ok" == GO ]] || { echo "Huỷ"; return 0; }
-  systemctl disable --now neopanel >/dev/null 2>&1 || true
-  rm -f "$UNIT"; systemctl daemon-reload
+  systemctl disable --now neopanel neopanel-update.path >/dev/null 2>&1 || true
+  rm -f "$UNIT" "$UPD_PATH" "$UPD_UNIT"; systemctl daemon-reload
   if [[ -n "${DOMAIN:-}" && -f "$BT/vhost/rewrite/$DOMAIN.conf" ]] && grep -q "$MARK" "$BT/vhost/rewrite/$DOMAIN.conf"; then
     if [[ -f "$BT/vhost/rewrite/$DOMAIN.conf.before-neopanel" ]]; then mv -f "$BT/vhost/rewrite/$DOMAIN.conf.before-neopanel" "$BT/vhost/rewrite/$DOMAIN.conf"
     else : >"$BT/vhost/rewrite/$DOMAIN.conf"; fi
@@ -440,6 +511,8 @@ menu() {
 
 case "${1:-}" in
   update) do_update "${2:-}" ;;
+  web-update) do_web_update ;;
+  post-update) do_post_update ;;
   admin-password) do_admin_pw ;;
   uninstall) do_uninstall ;;
   status) systemctl status neopanel --no-pager -l ;;
