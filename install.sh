@@ -20,7 +20,7 @@
 # --no-aapanel: VPS không có aaPanel — chỉ cài service, tự đặt reverse proxy HTTPS (Nginx/Caddy) tới 127.0.0.1:PORT.
 set -euo pipefail
 
-# NeoPanel 2.15.0 — github.com/AZZ-vopp/neopanel-install
+# NeoPanel 2.16.0 — github.com/AZZ-vopp/neopanel-install
 : "${NEOPANEL_REPO:=AZZ-vopp/neopanel-install}"
 : "${NEOPANEL_RELEASE_BASE:=https://github.com/$NEOPANEL_REPO/releases/latest/download}"
 : "${NEOPANEL_INSTALLER:=https://raw.githubusercontent.com/$NEOPANEL_REPO/main/install.sh}"
