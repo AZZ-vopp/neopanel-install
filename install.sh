@@ -20,7 +20,7 @@
 # --no-aapanel: VPS không có aaPanel — chỉ cài service, tự đặt reverse proxy HTTPS (Nginx/Caddy) tới 127.0.0.1:PORT.
 set -euo pipefail
 
-# NeoPanel 2.23.0 — github.com/AZZ-vopp/neopanel-install
+# NeoPanel 2.24.0 — github.com/AZZ-vopp/neopanel-install
 : "${NEOPANEL_REPO:=AZZ-vopp/neopanel-install}"
 : "${NEOPANEL_RELEASE_BASE:=https://github.com/$NEOPANEL_REPO/releases/latest/download}"
 : "${NEOPANEL_INSTALLER:=https://raw.githubusercontent.com/$NEOPANEL_REPO/main/install.sh}"
@@ -30,6 +30,7 @@ UNIT=/etc/systemd/system/neopanel.service
 UPD_PATH=/etc/systemd/system/neopanel-update.path       # admin → Cài đặt → "Cập nhật panel" (the panel drops a request file)
 UPD_UNIT=/etc/systemd/system/neopanel-update.service    # … this root oneshot runs `neopanel web-update`
 MENU=/usr/local/bin/neopanel
+UPD_LOCK=/run/neopanel-update.lock                      # one update at a time (`neopanel update` and the web button)
 BT=/www/server/panel
 BT_MYSQL=/www/server/mysql/bin/mysql
 BT_NGINX=/www/server/nginx/sbin/nginx
@@ -283,13 +284,18 @@ install_files() { # from a downloaded release dir
   # folder for the web button (the panel only reads it), data/update/ is where the panel drops its request
   chmod 755 "$APP" "$APP/bin" "$APP/update"
   [[ -x "$APP/bin/neopanel" ]] && cp -a "$APP/bin/neopanel" "$APP/bin/neopanel.old"
-  install -m 755 "$r/neopanel-linux-$a" "$APP/bin/neopanel.new" && mv -f "$APP/bin/neopanel.new" "$APP/bin/neopanel"
+  # a temp name of its own, then a rename: the running panel keeps its file, nobody sees a half-copied one
+  local nb; nb="$(mktemp "$APP/bin/.neopanel.XXXXXX")"
+  install -m 755 "$r/neopanel-linux-$a" "$nb" && mv -f "$nb" "$APP/bin/neopanel"
   rm -rf "$APP/dist-image.new"; mv "$r/dist" "$APP/dist-image.new"
   rm -rf "$APP/dist-image.old"; [[ -d "$APP/dist-image" ]] && mv "$APP/dist-image" "$APP/dist-image.old"
   mv "$APP/dist-image.new" "$APP/dist-image"
   install -m 644 "$r/VERSION" "$APP/VERSION"
   # the menu (`neopanel`) comes from the same release; replaced by rename, so a running copy is not disturbed
-  if [[ -f "$r/install.sh" ]]; then install -m 755 "$r/install.sh" "$MENU.new" && mv -f "$MENU.new" "$MENU"; else install_menu; fi
+  if [[ -f "$r/install.sh" ]]; then
+    local nm; nm="$(mktemp "$MENU.XXXXXX")"
+    install -m 755 "$r/install.sh" "$nm" && mv -f "$nm" "$MENU"
+  else install_menu; fi
   chown -R neopanel:neopanel "$APP/data" "$APP/dist"
   chmod 750 "$APP/data"
 }
@@ -407,8 +413,21 @@ do_install() {
 # ------------------------------------------------------------------ menu (installed)
 load_env() { set -a; . "$APP/.env"; set +a; PORT="${LISTEN##*:}"; DOMAIN="${PANEL_DOMAIN:-}"; }
 
+# One update at a time. Two at once (`neopanel update` over ssh while the admin pressed "Cập nhật", 2026-12-14) replaced
+# each other's files half-way: the service user could not run the binary and both rolled back. The second one waits,
+# then finds the new version already there.
+update_lock() {
+  command -v flock >/dev/null 2>&1 || return 0
+  exec 9>"$UPD_LOCK"   # held until this script exits; closed (9>&-) for what it starts, so nothing else keeps it
+  if ! flock -n 9; then
+    echo "Đang có một lần cập nhật khác chạy (nút Cập nhật trong admin hoặc cửa sổ khác) — đợi nó xong…"
+    flock -w 900 9 || die "lần cập nhật kia chạy quá 15 phút — thử lại sau"
+  fi
+}
+
 do_update() {
   load_env
+  update_lock
   step "Cập nhật NeoPanel"
   local old new; TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
   download_release "$TMPD"
@@ -417,8 +436,11 @@ do_update() {
   if [[ "${1:-}" != --force && "$old" != "?" ]] && ! ver_gt "$new" "$old"; then c_ok "Đã là bản mới nhất"; return 0; fi
   install_files "$TMPD"
   # the new release's own script adds what that version needs (.env keys, units) before the restart
-  bash "$MENU" post-update || c_warn "post-update lỗi — tiếp tục"
-  systemctl restart neopanel
+  bash "$MENU" post-update 9>&- || c_warn "post-update lỗi — tiếp tục"
+  # the service runs as neopanel: it must be able to reach and run the new file
+  chmod 755 "$APP" "$APP/bin" "$APP/bin/neopanel"
+  runuser -u neopanel -- test -x "$APP/bin/neopanel" || c_warn "user neopanel không chạy được $APP/bin/neopanel"
+  systemctl restart neopanel 9>&-
   if wait_up "$PORT"; then
     c_ok "Đã lên $new"
   else
@@ -426,7 +448,7 @@ do_update() {
     mv -f "$APP/bin/neopanel.old" "$APP/bin/neopanel"
     rm -rf "$APP/dist-image"; [[ -d "$APP/dist-image.old" ]] && mv "$APP/dist-image.old" "$APP/dist-image"
     echo "$old" >"$APP/VERSION"
-    systemctl restart neopanel
+    systemctl restart neopanel 9>&-
     wait_up "$PORT" && c_ok "Đã quay về $old" || die "panel vẫn chưa chạy — xem log: journalctl -u neopanel -n 50"
     return 1
   fi
