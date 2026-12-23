@@ -20,7 +20,7 @@
 # --no-aapanel: VPS không có aaPanel — chỉ cài service, tự đặt reverse proxy HTTPS (Nginx/Caddy) tới 127.0.0.1:PORT.
 set -euo pipefail
 
-# NeoPanel 2.37.0 — github.com/AZZ-vopp/neopanel-install
+# NeoPanel 2.38.0 — github.com/AZZ-vopp/neopanel-install
 : "${NEOPANEL_REPO:=AZZ-vopp/neopanel-install}"
 : "${NEOPANEL_RELEASE_BASE:=https://github.com/$NEOPANEL_REPO/releases/latest/download}"
 : "${NEOPANEL_INSTALLER:=https://raw.githubusercontent.com/$NEOPANEL_REPO/main/install.sh}"
@@ -434,6 +434,10 @@ do_update() {
   old="$(cat "$APP/VERSION" 2>/dev/null || echo '?')"; new="$(cat "$TMPD/VERSION")"
   echo "Đang dùng $old — bản mới $new"
   if [[ "${1:-}" != --force && "$old" != "?" ]] && ! ver_gt "$new" "$old"; then c_ok "Đã là bản mới nhất"; return 0; fi
+  # a rollback of an earlier update let the old binary run on the newer database; the new binary needs no such pass
+  if [[ -f /etc/systemd/system/neopanel.service.d/rollback.conf ]]; then
+    rm -f /etc/systemd/system/neopanel.service.d/rollback.conf; systemctl daemon-reload 9>&-
+  fi
   install_files "$TMPD"
   # the new release's own script adds what that version needs (.env keys, units) before the restart
   bash "$MENU" post-update 9>&- || c_warn "post-update lỗi — tiếp tục"
@@ -448,6 +452,10 @@ do_update() {
     mv -f "$APP/bin/neopanel.old" "$APP/bin/neopanel"
     rm -rf "$APP/dist-image"; [[ -d "$APP/dist-image.old" ]] && mv "$APP/dist-image.old" "$APP/dist-image"
     echo "$old" >"$APP/VERSION"
+    # the new binary may already have migrated the database: the old one refuses a newer schema unless told
+    mkdir -p /etc/systemd/system/neopanel.service.d
+    printf '[Service]\nEnvironment=NEOPANEL_ALLOW_NEWER_DB=1\n' >/etc/systemd/system/neopanel.service.d/rollback.conf
+    systemctl daemon-reload 9>&-
     systemctl restart neopanel 9>&-
     wait_up "$PORT" && c_ok "Đã quay về $old" || die "panel vẫn chưa chạy — xem log: journalctl -u neopanel -n 50"
     return 1
